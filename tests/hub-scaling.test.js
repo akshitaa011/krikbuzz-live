@@ -1,0 +1,77 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { WebSocket } from '../server/node_modules/ws/wrapper.mjs';
+import { createDatabase } from '../server/src/db.js';
+import { MemoryPubSub } from '../server/src/pubsub.js';
+import { createWsHub } from '../server/src/wsHub.js';
+import { createMatchSimulator } from '../server/src/simulator.js';
+
+function listen(server) {
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve(server.address().port);
+    });
+  });
+}
+
+function waitForBall(ws, targetSeq, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for seq ${targetSeq}`)), timeoutMs);
+    const onMsg = (raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === 'ball' && msg.seq === targetSeq) {
+        clearTimeout(timer);
+        ws.off('message', onMsg);
+        resolve(msg);
+      }
+    };
+    ws.on('message', onMsg);
+  });
+}
+
+test('G1 scaling: 2 WebSocket hub instances stay in sync via shared pub/sub bus', async () => {
+  const db = createDatabase(':memory:');
+  const sharedBus = new MemoryPubSub(); // Drop-in substitute for RedisPubSub
+
+  const serverA = http.createServer();
+  const serverB = http.createServer();
+  const hubA = createWsHub({ server: serverA, db, pubsub: sharedBus, instanceId: 'hub-A' });
+  const hubB = createWsHub({ server: serverB, db, pubsub: sharedBus, instanceId: 'hub-B' });
+
+  const portA = await listen(serverA);
+  const portB = await listen(serverB);
+
+  const simA = createMatchSimulator({ db, wsHub: hubA, intervalMs: 60000, autoStartMatchId: 'demo' });
+
+  const wsA = new WebSocket(`ws://127.0.0.1:${portA}/ws?matchId=demo&since=0`);
+  const wsB = new WebSocket(`ws://127.0.0.1:${portB}/ws?matchId=demo&since=0`);
+
+  await Promise.all([
+    new Promise((r) => wsA.once('open', r)),
+    new Promise((r) => wsB.once('open', r)),
+  ]);
+
+  // Simulate ball on hub A; BOTH client A (on hub A) and client B (on hub B) must receive it fast!
+  const pA = waitForBall(wsA, 1);
+  const pB = waitForBall(wsB, 1);
+  const started = Date.now();
+  await simA.simulateBall('demo', { runs: 6 });
+
+  const [msgA, msgB] = await Promise.all([pA, pB]);
+  const elapsed = Date.now() - started;
+
+  assert.equal(msgA.seq, 1);
+  assert.equal(msgB.seq, 1);
+  assert.equal(msgB.runs, 6);
+  assert.ok(elapsed < 1000, `Cross-hub fan-out took ${elapsed}ms (>1000ms)`);
+
+  wsA.close();
+  wsB.close();
+  await hubA.close();
+  await hubB.close();
+  serverA.close();
+  serverB.close();
+  await sharedBus.close();
+  db.close();
+});

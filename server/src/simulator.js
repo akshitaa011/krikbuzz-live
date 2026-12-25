@@ -1,0 +1,291 @@
+import { TEAMS, computeScoreboard, formatOvers, isLegalDelivery, scorePrediction } from './cricket.js';
+import { generateBallCommentary, generateInningsSummary } from './ai.js';
+
+const DISMISSAL_TYPES = ['caught', 'bowled', 'lbw', 'caught behind', 'run out', 'stumped'];
+
+function pickWeightedOutcome(rand = Math.random()) {
+  // Realistic high-energy T20 Blitz distribution
+  if (rand < 0.24) return { runs: 0, extraType: null, wicket: false };
+  if (rand < 0.56) return { runs: 1, extraType: null, wicket: false };
+  if (rand < 0.69) return { runs: 2, extraType: null, wicket: false };
+  if (rand < 0.72) return { runs: 3, extraType: null, wicket: false };
+  if (rand < 0.85) return { runs: 4, extraType: null, wicket: false };
+  if (rand < 0.91) return { runs: 6, extraType: null, wicket: false };
+  if (rand < 0.945) return { runs: 0, extraType: 'wide', wicket: false };
+  if (rand < 0.965) return { runs: 1, extraType: 'no-ball', wicket: false };
+  return {
+    runs: 0,
+    extraType: null,
+    wicket: true,
+    dismissal: DISMISSAL_TYPES[Math.floor(Math.random() * DISMISSAL_TYPES.length)],
+  };
+}
+
+function getNextBatter(battingTeamCode, usedBatters) {
+  const roster = TEAMS[battingTeamCode]?.batters || TEAMS.IND.batters;
+  for (const name of roster) {
+    if (!usedBatters.has(name)) return name;
+  }
+  return roster[roster.length - 1];
+}
+
+function pickBowlerForOver(bowlingTeamCode, overNumber) {
+  const bowlers = TEAMS[bowlingTeamCode]?.bowlers || TEAMS.AUS.bowlers;
+  return bowlers[(overNumber - 1) % bowlers.length];
+}
+
+export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMatchId = 'demo' }) {
+  let timer = null;
+  let running = false;
+  let pauseTicks = 0;
+
+  async function simulateBall(matchId, override = null) {
+    const match = db.getMatchById(matchId);
+    if (!match) {
+      throw new Error(`Match '${matchId}' not found`);
+    }
+
+    let cycle = match.currentCycle;
+    let cycleBalls = db.getBallsForCycle(matchId, cycle);
+    let sb = computeScoreboard(match, cycleBalls, cycle);
+
+    // If previous cycle is completed, seamlessly start a new cycle with monotonically increasing seq!
+    if (sb.innings2Completed) {
+      cycle += 1;
+      db.advanceMatchCycle(matchId, cycle);
+      cycleBalls = [];
+      sb = computeScoreboard({ ...match, currentCycle: cycle }, [], cycle);
+      await wsHub.broadcast(matchId, {
+        type: 'match_reset',
+        matchId,
+        cycle,
+        scoreboard: sb,
+      });
+    }
+
+    const innings = sb.innings1Completed && !sb.innings2Completed ? 2 : 1;
+    const innSummary = innings === 2 ? sb.innings2 : sb.innings1;
+    const battingTeam = innSummary.battingTeam;
+    const bowlingTeam = innSummary.bowlingTeam;
+    const legalBallsBefore = innSummary.legalBalls;
+    const overNumber = Math.floor(legalBallsBefore / 6) + 1;
+
+    // Determine crease pair & bowler
+    const lastInningsBall = [...cycleBalls].reverse().find((b) => b.innings === innings) || null;
+    const battingRoster = TEAMS[battingTeam]?.batters || TEAMS.IND.batters;
+    const usedBatters = new Set(innSummary.batters.map((b) => b.name));
+
+    let striker = lastInningsBall?.nextStriker || battingRoster[0];
+    let nonStriker = lastInningsBall?.nextNonStriker || battingRoster[1];
+    usedBatters.add(striker);
+    usedBatters.add(nonStriker);
+
+    const bowler = pickBowlerForOver(bowlingTeam, overNumber);
+
+    // Determine delivery outcome (manual admin override or realistic random)
+    let outcome;
+    if (override && typeof override === 'object') {
+      const extraType =
+        override.extraType || override.extra === 'wide' || override.extra === 'no-ball'
+          ? override.extraType || override.extra
+          : null;
+      const wicket = Boolean(override.wicket);
+      const runs = wicket ? 0 : Math.max(0, Math.min(6, Number(override.runs ?? 0)));
+      outcome = {
+        runs,
+        extraType,
+        wicket,
+        dismissal: wicket ? override.dismissal || 'caught' : null,
+      };
+    } else {
+      outcome = pickWeightedOutcome();
+    }
+
+    const legal = isLegalDelivery(outcome.extraType);
+    const totalRuns =
+      outcome.extraType === 'wide'
+        ? 1 + outcome.runs
+        : outcome.extraType === 'no-ball'
+        ? 1 + outcome.runs
+        : outcome.runs;
+
+    const legalBallsAfter = legalBallsBefore + (legal ? 1 : 0);
+    const ballInOver = legal ? ((legalBallsAfter - 1) % 6) + 1 : (legalBallsBefore % 6) + 1;
+    const overLabel = formatOvers(legalBallsAfter);
+
+    // Compute next striker / non-striker / bowler
+    let nextStriker = striker;
+    let nextNonStriker = nonStriker;
+
+    if (outcome.wicket) {
+      const incoming = getNextBatter(battingTeam, usedBatters);
+      nextStriker = incoming;
+    } else if (outcome.runs % 2 === 1) {
+      nextStriker = nonStriker;
+      nextNonStriker = striker;
+    }
+
+    const overCompleted = legal && legalBallsAfter % 6 === 0;
+    if (overCompleted) {
+      // Strike rotates at end of every completed over
+      const tmp = nextStriker;
+      nextStriker = nextNonStriker;
+      nextNonStriker = tmp;
+    }
+
+    const nextBowler = overCompleted ? pickBowlerForOver(bowlingTeam, overNumber + 1) : bowler;
+
+    // Persist ball with strictly increasing monotonic seq
+    const savedBall = db.recordBall(
+      {
+        matchId,
+        cycle,
+        innings,
+        overNumber,
+        ballInOver,
+        overLabel,
+        batter: striker,
+        nonStriker,
+        bowler,
+        nextStriker,
+        nextNonStriker,
+        nextBowler,
+        runs: outcome.runs,
+        totalRuns,
+        extraType: outcome.extraType,
+        wicket: outcome.wicket,
+        dismissal: outcome.dismissal || null,
+        commentary: null, // Generated asynchronously so live feed is NEVER blocked!
+      },
+      cycle,
+      'live'
+    );
+
+    const updatedBalls = [...cycleBalls, savedBall];
+    const updatedScoreboard = computeScoreboard({ ...match, currentCycle: cycle }, updatedBalls, cycle);
+
+    // Broadcast live ball IMMEDIATELY (well under 1 second!)
+    const ballEvent = {
+      type: 'ball',
+      matchId,
+      seq: savedBall.seq,
+      isReplay: false,
+      ...savedBall,
+      scoreboard: updatedScoreboard,
+    };
+    await wsHub.broadcast(matchId, ballEvent);
+
+    // If over just completed (or innings ended mid-over), score predictions for this over
+    const inningsNowCompleted = innings === 1 ? updatedScoreboard.innings1Completed : updatedScoreboard.innings2Completed;
+    if (overCompleted || inningsNowCompleted) {
+      const innObj = innings === 2 ? updatedScoreboard.innings2 : updatedScoreboard.innings1;
+      const overEntry = innObj.overTotals.find((o) => o.over === overNumber);
+      const actualRuns = overEntry ? overEntry.runs : 0;
+      const scored = db.scorePredictionsForOver(matchId, cycle, innings, overNumber, actualRuns, scorePrediction);
+      if (scored.length > 0) {
+        const leaderboard = db.getLeaderboard(matchId);
+        await wsHub.broadcast(matchId, {
+          type: 'prediction_scored',
+          matchId,
+          innings,
+          over: overNumber,
+          actualRuns,
+          scored,
+          leaderboard,
+        });
+        await wsHub.broadcast(matchId, {
+          type: 'leaderboard',
+          matchId,
+          leaderboard,
+        });
+      }
+    }
+
+    // M6(a): Fire-and-forget async AI commentary (NEVER blocks ball fan-out!)
+    generateBallCommentary(savedBall, updatedScoreboard)
+      .then((commentary) => {
+        if (!commentary) return;
+        db.updateBallCommentary(matchId, savedBall.seq, commentary);
+        return wsHub.broadcast(matchId, {
+          type: 'commentary',
+          matchId,
+          seq: savedBall.seq,
+          commentary,
+        });
+      })
+      .catch((err) => {
+        console.warn('[ai] commentary generation failed:', err.message);
+      });
+
+    // G2: Async AI innings summary (3 highlights) whenever an innings ends
+    const justFinishedInnings1 = innings === 1 && !sb.innings1Completed && updatedScoreboard.innings1Completed;
+    const justFinishedInnings2 = innings === 2 && !sb.innings2Completed && updatedScoreboard.innings2Completed;
+    if (justFinishedInnings1 || justFinishedInnings2) {
+      const finishedInnNum = justFinishedInnings1 ? 1 : 2;
+      const finishedInnObj = finishedInnNum === 1 ? updatedScoreboard.innings1 : updatedScoreboard.innings2;
+      generateInningsSummary(finishedInnObj)
+        .then(({ summary, highlights }) => {
+          const saved = db.saveInningsSummary({
+            matchId,
+            cycle,
+            innings: finishedInnNum,
+            summary,
+            highlights,
+          });
+          return wsHub.broadcast(matchId, {
+            type: 'innings_summary',
+            matchId,
+            ...saved,
+          });
+        })
+        .catch((err) => {
+          console.warn('[ai] innings summary failed:', err.message);
+        });
+    }
+
+    return { ball: savedBall, scoreboard: updatedScoreboard };
+  }
+
+  async function tick() {
+    if (running) return;
+    running = true;
+    try {
+      if (pauseTicks > 0) {
+        pauseTicks -= 1;
+        return;
+      }
+      const res = await simulateBall(autoStartMatchId);
+      if (res.scoreboard.innings2Completed) {
+        // Brief celebration pause before next looped cycle starts
+        pauseTicks = 2;
+      }
+    } catch (err) {
+      console.error('[simulator] tick failed:', err.message);
+    } finally {
+      running = false;
+    }
+  }
+
+  function start() {
+    if (timer) return;
+    // Ensure demo match always has at least a few balls so first load looks alive
+    const existing = db.getMatchById(autoStartMatchId);
+    if (existing && existing.lastSeq === 0) {
+      // Seed 4 balls synchronously on cold boot? No, run async tick right away.
+      void tick();
+    }
+    timer = setInterval(() => {
+      void tick();
+    }, intervalMs);
+    timer.unref?.();
+  }
+
+  function stop() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  return { simulateBall, start, stop };
+}

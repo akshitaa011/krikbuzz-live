@@ -1,0 +1,54 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+  hub-1:
+    build: .
+    environment:
+      PORT: 4000
+      INSTANCE_ID: hub-1
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production-32-chars-min}
+      DB_PATH: /data/krikbuzz.db
+      ENABLE_SIMULATOR: "true"
+      BALL_INTERVAL_MS: "2500"
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    volumes:
+      - krikbuzz_data:/data
+    depends_on:
+      - redis
+
+  hub-2:
+    build: .
+    environment:
+      PORT: 4000
+      INSTANCE_ID: hub-2
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production-32-chars-min}
+      DB_PATH: /data/krikbuzz.db
+      ENABLE_SIMULATOR: "false"
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    volumes:
+      - krikbuzz_data:/data
+    depends_on:
+      - redis
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - hub-1
+      - hub-2
+
+volumes:
+  krikbuzz_data:
