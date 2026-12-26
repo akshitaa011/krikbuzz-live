@@ -48,8 +48,9 @@ Runs:
 docker compose up --build
 # Runs nginx (8080) -> hub-1 + hub-2 synced via Redis pub/sub & shared rate limiting
 ```
-- **Render Blueprint (`render.yaml`)**: Provisions a persistent disk mounted at `/var/data` (`DB_PATH=/var/data/krikbuzz.db`) so user accounts, balls, predictions, and chat survive restarts/redeploys, plus a managed Redis-compatible `keyvalue` service (`krikbuzz-redis`, private network only) wired into `REDIS_URL`. *(Note: Render persistent disks are single-instance only; to scale horizontally across 2+ web instances on Render, move persistent storage to managed PostgreSQL.)*
-- **CI (`.github/workflows/ci.yml`)**: Runs `npm test` (unit, 2-hub scaling, and 50-client WS contract tests) and `npm run build` on Node 24 for every push to `main` and pull request.
+- **Render Blueprint (`render.yaml`)**: Provisions a persistent disk mounted at `/var/data` (`DB_PATH=/var/data/krikbuzz.db`) so user accounts, balls, predictions, and chat survive restarts/redeploys, plus a managed Redis-compatible `keyvalue` service (`krikbuzz-redis`, private network only, `noeviction`) wired into `REDIS_URL` with `REQUIRE_REDIS=true` (fail-fast startup if Redis is unavailable). *(Note: Render persistent disks are single-instance only; to scale horizontally across 2+ web instances on Render, move persistent storage to managed PostgreSQL — the simulator already uses a distributed Redis leader lease so only one instance generates deliveries.)*
+- **Live deployment verification (`scripts/verify-deployment.mjs`)**: Run `npm run verify:deploy -- https://your-service.onrender.com` after deploying to verify health, signup/login, two concurrent WS sessions receiving identical live balls, reconnect replay + synced scoreboard, predictions/leaderboard, chat `422` moderation, and `429` rate limiting.
+- **CI (`.github/workflows/ci.yml`)**: Runs `npm test` (unit, 2-hub scaling + leader lock, and 50-client WS contract tests) and `npm run build` on Node 24 for every push to `main` and pull request.
 
 ---
 

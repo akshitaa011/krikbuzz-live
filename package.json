@@ -12,7 +12,8 @@
     "start": "npm --prefix server start",
     "test": "node --test tests/unit.test.js tests/hub-scaling.test.js tests/contract.test.js",
     "test:unit": "node --test tests/unit.test.js tests/hub-scaling.test.js",
-    "test:contract": "node --test tests/contract.test.js"
+    "test:contract": "node --test tests/contract.test.js",
+    "verify:deploy": "node scripts/verify-deployment.mjs"
   },
   "engines": {
     "node": ">=22.5.0"

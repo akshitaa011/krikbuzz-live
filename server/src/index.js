@@ -22,6 +22,8 @@ async function main() {
   const simulator = createMatchSimulator({
     db,
     wsHub,
+    pubsub,
+    ownerId: config.instanceId,
     intervalMs: config.ballIntervalMs,
     autoStartMatchId: 'demo',
   });
@@ -42,7 +44,7 @@ async function main() {
   });
 
   const shutdown = async () => {
-    simulator.stop();
+    await simulator.stop();
     await wsHub.close();
     await pubsub.close();
     server.close(() => {

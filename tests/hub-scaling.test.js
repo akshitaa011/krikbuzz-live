@@ -95,3 +95,52 @@ test('production Redis guardrail: fails fast when Redis is required but missing/
     /Redis is required in production/
   );
 });
+
+test('distributed simulator leader lock: only one instance generates deliveries, standby fails over cleanly', async () => {
+  const db = createDatabase(':memory:');
+  const sharedBus = new MemoryPubSub();
+  const noopHub = {
+    broadcast: async () => {},
+    getStats: () => ({ perMatch: {} }),
+  };
+
+  const sim1 = createMatchSimulator({
+    db,
+    wsHub: noopHub,
+    pubsub: sharedBus,
+    ownerId: 'hub-1',
+    intervalMs: 60_000,
+    leaderLockTtlMs: 1000,
+    autoStartMatchId: 'demo',
+  });
+  const sim2 = createMatchSimulator({
+    db,
+    wsHub: noopHub,
+    pubsub: sharedBus,
+    ownerId: 'hub-2',
+    intervalMs: 60_000,
+    leaderLockTtlMs: 1000,
+    autoStartMatchId: 'demo',
+  });
+
+  // Both instances tick simultaneously; only hub-1 should acquire the lease and advance seq by 1
+  await Promise.all([sim1.tick(), sim2.tick()]);
+  assert.equal(sim1.getIsLeader(), true);
+  assert.equal(sim2.getIsLeader(), false);
+  assert.equal(db.getMatchById('demo').lastSeq, 1);
+
+  // Subsequent concurrent tick still produces exactly 1 more ball (no duplicate/double speed)
+  await sim1.tick();
+  await sim2.tick();
+  assert.equal(db.getMatchById('demo').lastSeq, 2);
+
+  // Graceful shutdown releases lock so standby hub-2 immediately takes over
+  await sim1.stop();
+  await sim2.tick();
+  assert.equal(sim2.getIsLeader(), true);
+  assert.equal(db.getMatchById('demo').lastSeq, 3);
+
+  await sim2.stop();
+  await sharedBus.close();
+  db.close();
+});

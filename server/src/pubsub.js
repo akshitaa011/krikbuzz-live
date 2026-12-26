@@ -4,6 +4,7 @@ import Redis from 'ioredis';
 
 const CHANNEL_PREFIX = 'krikbuzz:match:';
 const RATE_LIMIT_PREFIX = 'krikbuzz:rl:';
+const LEADER_LOCK_PREFIX = 'krikbuzz:leader:';
 
 // Atomic sliding-window rate limiter script for Redis (shared across all hub instances)
 const SLIDING_WINDOW_LUA = `
@@ -28,6 +29,30 @@ redis.call('PEXPIRE', key, window)
 return {1, maxReq - count - 1, 0}
 `;
 
+// Atomic leader lease acquire/renew script so only one simulator instance runs per match
+const ACQUIRE_LEADER_LUA = `
+local key = KEYS[1]
+local owner = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local current = redis.call('GET', key)
+if not current then
+  redis.call('SET', key, owner, 'PX', ttl)
+  return 1
+elseif current == owner then
+  redis.call('PEXPIRE', key, ttl)
+  return 1
+end
+return 0
+`;
+
+// Atomic leader release script (only the current owner can release)
+const RELEASE_LEADER_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`;
+
 /**
  * In-memory pub/sub bus (single instance default or shared test bus for multi-hub tests).
  */
@@ -36,6 +61,7 @@ export class MemoryPubSub {
     this.emitter = new EventEmitter();
     this.emitter.setMaxListeners(200);
     this.rateBuckets = new Map();
+    this.leaderLocks = new Map();
     this.mode = 'memory';
   }
 
@@ -83,9 +109,29 @@ export class MemoryPubSub {
     };
   }
 
+  async acquireLeaderLock(lockKey, ownerId, ttlMs = 10_000) {
+    const now = Date.now();
+    const existing = this.leaderLocks.get(lockKey);
+    if (!existing || existing.expiresAt <= now || existing.ownerId === ownerId) {
+      this.leaderLocks.set(lockKey, { ownerId, expiresAt: now + ttlMs });
+      return true;
+    }
+    return false;
+  }
+
+  async releaseLeaderLock(lockKey, ownerId) {
+    const existing = this.leaderLocks.get(lockKey);
+    if (existing && existing.ownerId === ownerId) {
+      this.leaderLocks.delete(lockKey);
+      return true;
+    }
+    return false;
+  }
+
   async close() {
     this.emitter.removeAllListeners();
     this.rateBuckets.clear();
+    this.leaderLocks.clear();
   }
 }
 
@@ -170,6 +216,27 @@ export class RedisPubSub {
       remaining: Number(remaining) || 0,
       retryAfterSeconds: Number(retryAfterMs) > 0 ? Math.ceil(Number(retryAfterMs) / 1000) : 0,
     };
+  }
+
+  async acquireLeaderLock(lockKey, ownerId, ttlMs = 10_000) {
+    const acquired = await this.pub.eval(
+      ACQUIRE_LEADER_LUA,
+      1,
+      `${LEADER_LOCK_PREFIX}${lockKey}`,
+      ownerId,
+      ttlMs
+    );
+    return Number(acquired) === 1;
+  }
+
+  async releaseLeaderLock(lockKey, ownerId) {
+    const released = await this.pub.eval(
+      RELEASE_LEADER_LUA,
+      1,
+      `${LEADER_LOCK_PREFIX}${lockKey}`,
+      ownerId
+    );
+    return Number(released) === 1;
   }
 
   async close() {

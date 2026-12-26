@@ -34,9 +34,19 @@ function pickBowlerForOver(bowlingTeamCode, overNumber) {
   return bowlers[(overNumber - 1) % bowlers.length];
 }
 
-export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMatchId = 'demo' }) {
+export function createMatchSimulator({
+  db,
+  wsHub,
+  pubsub = null,
+  ownerId = 'sim-local',
+  intervalMs = 2500,
+  leaderLockTtlMs = Math.max(8000, intervalMs * 4),
+  autoStartMatchId = 'demo',
+}) {
   let timer = null;
   let running = false;
+  let isLeader = false;
+  const lockKey = `simulator:${autoStartMatchId}`;
 
   async function simulateBall(matchId, override = null, { forceLlm = false } = {}) {
     const match = db.getMatchById(matchId);
@@ -253,6 +263,16 @@ export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMa
     if (running) return;
     running = true;
     try {
+      // Distributed leader lock ensures only one instance drives the match simulator
+      if (pubsub?.acquireLeaderLock) {
+        const acquired = await pubsub.acquireLeaderLock(lockKey, ownerId, leaderLockTtlMs);
+        if (acquired && !isLeader) {
+          console.log(`[simulator] ${ownerId} acquired leader lock for match "${autoStartMatchId}"`);
+        }
+        isLeader = acquired;
+        if (!acquired) return;
+      }
+
       // Loop continuously with no multi-tick pause so cadence always stays <= 3s
       await simulateBall(autoStartMatchId);
     } catch (err) {
@@ -264,24 +284,24 @@ export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMa
 
   function start() {
     if (timer) return;
-    // Ensure demo match always has at least a few balls so first load looks alive
-    const existing = db.getMatchById(autoStartMatchId);
-    if (existing && existing.lastSeq === 0) {
-      // Seed 4 balls synchronously on cold boot? No, run async tick right away.
-      void tick();
-    }
+    // Attempt immediate tick on startup so leader starts advancing right away
+    void tick();
     timer = setInterval(() => {
       void tick();
     }, intervalMs);
     timer.unref?.();
   }
 
-  function stop() {
+  async function stop() {
     if (timer) {
       clearInterval(timer);
       timer = null;
     }
+    if (isLeader && pubsub?.releaseLeaderLock) {
+      await pubsub.releaseLeaderLock(lockKey, ownerId).catch(() => {});
+      isLeader = false;
+    }
   }
 
-  return { simulateBall, start, stop };
+  return { simulateBall, start, stop, tick, getIsLeader: () => isLeader };
 }
