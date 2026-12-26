@@ -2,8 +2,14 @@ services:
   - type: web
     name: krikbuzz-live
     runtime: docker
-    plan: free
+    # Starter plan enables a persistent disk for SQLite.
+    # For multi-instance horizontal scaling, replace SQLite+disk with managed PostgreSQL.
+    plan: starter
     healthCheckPath: /api/health
+    disk:
+      name: krikbuzz-sqlite-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
@@ -14,7 +20,12 @@ services:
       - key: BALL_INTERVAL_MS
         value: "2500"
       - key: DB_PATH
-        value: /tmp/krikbuzz.db
+        value: /var/data/krikbuzz.db
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: krikbuzz-redis
+          property: connectionString
       - key: ADMIN_EMAIL
         value: admin@krikbuzz.local
       - key: ADMIN_PASSWORD
@@ -23,3 +34,10 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
+
+  # Managed Redis-compatible store (Valkey) for Pub/Sub fan-out & shared chat rate limiting
+  - type: keyvalue
+    name: krikbuzz-redis
+    plan: free
+    ipAllowList: []
+    maxmemoryPolicy: allkeys-lru

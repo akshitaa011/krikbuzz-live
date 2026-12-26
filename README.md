@@ -43,11 +43,13 @@ Runs:
 - `tests/hub-scaling.test.js` — **G1**: 2 independent WebSocket hubs synchronized over a shared pub/sub bus
 - `tests/contract.test.js` — Full contract + **50 concurrent WebSocket clients receiving every ball in <1s** + reconnect replay + predictions + chat 422/429 + admin RBAC + grounded Q&A
 
-### 6. Multi-Instance Redis Scaling (G1)
+### 6. Multi-Instance Redis Scaling (G1) & Deployment
 ```bash
 docker compose up --build
-# Runs nginx (8080) -> hub-1 + hub-2 synced via Redis pub/sub
+# Runs nginx (8080) -> hub-1 + hub-2 synced via Redis pub/sub & shared rate limiting
 ```
+- **Render Blueprint (`render.yaml`)**: Provisions a persistent disk mounted at `/var/data` (`DB_PATH=/var/data/krikbuzz.db`) so user accounts, balls, predictions, and chat survive restarts/redeploys, plus a managed Redis-compatible `keyvalue` service (`krikbuzz-redis`, private network only) wired into `REDIS_URL`. *(Note: Render persistent disks are single-instance only; to scale horizontally across 2+ web instances on Render, move persistent storage to managed PostgreSQL.)*
+- **CI (`.github/workflows/ci.yml`)**: Runs `npm test` (unit, 2-hub scaling, and 50-client WS contract tests) and `npm run build` on Node 24 for every push to `main` and pull request.
 
 ---
 
