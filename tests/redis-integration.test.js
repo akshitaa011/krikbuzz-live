@@ -46,36 +46,40 @@ test(
       const blocked = await busB.checkRateLimit(rlKey, 5, 10_000);
       assert.equal(blocked.allowed, false);
 
-      // 3. Atomic leader lock, renewal, owner-checked release, and monotonic fencing tokens
+      // 3. Atomic Redis lease + DB-backed durable monotonic fencing tokens (survives Redis data loss)
+      db.activateLeaderFence('demo', 5); // simulate prior DB fence = 5
+
       const a1 = await busA.acquireLeaderLock(lockKey, 'hub-A', 2000);
       assert.equal(a1.acquired, true);
-      assert.equal(a1.fencingToken, 1);
-      db.activateLeaderFence('demo', a1.fencingToken);
+      assert.equal(a1.isNewLease, true);
+      const fenceA = db.allocateLeaderFence('demo');
+      assert.equal(fenceA, 6);
 
       const bDenied = await busB.acquireLeaderLock(lockKey, 'hub-B', 2000);
       assert.equal(bDenied.acquired, false);
 
-      // Renewal preserves same token
+      // Renewal reports isNewLease = false (keeps active DB fence token)
       const aRenew = await busA.acquireLeaderLock(lockKey, 'hub-A', 2000);
       assert.equal(aRenew.acquired, true);
-      assert.equal(aRenew.fencingToken, 1);
+      assert.equal(aRenew.isNewLease, false);
 
       // Wrong owner cannot release hub-A's lock
       const wrongRelease = await busB.releaseLeaderLock(lockKey, 'hub-B');
       assert.equal(wrongRelease, false);
 
-      // Proper owner releases -> hub-B acquires with higher monotonic fence token (2)
+      // Proper owner releases (simulating expiry or Redis restart clearing the lock key)
       const okRelease = await busA.releaseLeaderLock(lockKey, 'hub-A');
       assert.equal(okRelease, true);
 
       const b2 = await busB.acquireLeaderLock(lockKey, 'hub-B', 2000);
       assert.equal(b2.acquired, true);
-      assert.equal(b2.fencingToken, 2);
-      db.activateLeaderFence('demo', b2.fencingToken);
+      assert.equal(b2.isNewLease, true);
+      const fenceB = db.allocateLeaderFence('demo');
+      assert.equal(fenceB, 7);
 
-      // Stale token from hub-A is rejected by DB
+      // Stale token from hub-A (6) is rejected by DB
       assert.throws(
-        () => db.activateLeaderFence('demo', a1.fencingToken),
+        () => db.activateLeaderFence('demo', fenceA),
         (err) => err.code === 'STALE_LEADER'
       );
 

@@ -265,24 +265,28 @@ export function createMatchSimulator({
     if (running) return;
     running = true;
     try {
-      // Distributed leader lock with monotonic fencing token ensures only one live leader writes deliveries.
+      // Distributed leader lock (Redis lease) + DB-backed durable monotonic fencing token.
+      // Because the DB allocates the token on every new lease, Redis restarts/data loss
+      // can NEVER reset the fencing token below matches.leader_fence.
       let fence = null;
       if (pubsub?.acquireLeaderLock) {
         const res = await pubsub.acquireLeaderLock(lockKey, ownerId, leaderLockTtlMs);
         const acquired = typeof res === 'boolean' ? res : Boolean(res?.acquired);
-        fence = typeof res === 'object' && res?.fencingToken ? res.fencingToken : null;
         if (!acquired) {
           isLeader = false;
           currentFencingToken = null;
           return;
         }
-        // Immediately activate fencing token in DB BEFORE simulating any ball so an expired leader
-        // cannot slip a stale write in between lease acquisition and the new leader's first write.
-        if (fence !== null && typeof db.activateLeaderFence === 'function') {
-          db.activateLeaderFence(autoStartMatchId, fence);
-        }
-        if (!isLeader) {
+        const isNewLease = typeof res === 'object' ? Boolean(res?.isNewLease) : !isLeader;
+        if (isNewLease || currentFencingToken === null) {
+          if (typeof db.allocateLeaderFence === 'function') {
+            fence = db.allocateLeaderFence(autoStartMatchId);
+          } else if (typeof res === 'object' && res?.fencingToken) {
+            fence = res.fencingToken;
+          }
           console.log(`[simulator] ${ownerId} acquired leader lock for match "${autoStartMatchId}" (fence=${fence})`);
+        } else {
+          fence = currentFencingToken;
         }
         isLeader = true;
         currentFencingToken = fence;

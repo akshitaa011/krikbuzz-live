@@ -5,7 +5,6 @@ import Redis from 'ioredis';
 const CHANNEL_PREFIX = 'krikbuzz:match:';
 const RATE_LIMIT_PREFIX = 'krikbuzz:rl:';
 const LEADER_LOCK_PREFIX = 'krikbuzz:leader:';
-const LEADER_FENCE_PREFIX = 'krikbuzz:fence:';
 
 // Atomic sliding-window rate limiter script for Redis (shared across all hub instances)
 const SLIDING_WINDOW_LUA = `
@@ -30,36 +29,29 @@ redis.call('PEXPIRE', key, window)
 return {1, maxReq - count - 1, 0}
 `;
 
-// Atomic leader lease acquire/renew script with monotonically increasing fencing token.
-// Even if a paused leader wakes up after its TTL expired, its stale token is rejected by the DB.
+// Atomic leader lease acquire/renew script (Redis coordinates lease ownership only;
+// the durable monotonic fencing token is allocated atomically by the database so
+// Redis restarts or key loss can never reset the fence below the DB value).
+// Returns { acquired (1|0), isNewLease (1|0) }.
 const ACQUIRE_LEADER_LUA = `
 local lockKey = KEYS[1]
-local fenceKey = KEYS[2]
 local owner = ARGV[1]
 local ttl = tonumber(ARGV[2])
 local current = redis.call('GET', lockKey)
 if not current then
-  local token = redis.call('INCR', fenceKey)
-  redis.call('SET', lockKey, owner .. '|' .. token, 'PX', ttl)
-  return {1, token}
+  redis.call('SET', lockKey, owner, 'PX', ttl)
+  return {1, 1}
 end
-local sep = string.find(current, '|', 1, true)
-if sep and string.sub(current, 1, sep - 1) == owner then
-  local token = tonumber(string.sub(current, sep + 1)) or 0
+if current == owner then
   redis.call('PEXPIRE', lockKey, ttl)
-  return {1, token}
+  return {1, 0}
 end
 return {0, 0}
 `;
 
 // Atomic leader release script (only the current owner can release)
 const RELEASE_LEADER_LUA = `
-local current = redis.call('GET', KEYS[1])
-if not current then
-  return 0
-end
-local sep = string.find(current, '|', 1, true)
-if sep and string.sub(current, 1, sep - 1) == ARGV[1] then
+if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
 end
 return 0
@@ -74,7 +66,6 @@ export class MemoryPubSub {
     this.emitter.setMaxListeners(200);
     this.rateBuckets = new Map();
     this.leaderLocks = new Map();
-    this.fenceCounters = new Map();
     this.mode = 'memory';
   }
 
@@ -126,16 +117,14 @@ export class MemoryPubSub {
     const now = Date.now();
     const existing = this.leaderLocks.get(lockKey);
     if (!existing || existing.expiresAt <= now) {
-      const nextToken = (this.fenceCounters.get(lockKey) || 0) + 1;
-      this.fenceCounters.set(lockKey, nextToken);
-      this.leaderLocks.set(lockKey, { ownerId, token: nextToken, expiresAt: now + ttlMs });
-      return { acquired: true, fencingToken: nextToken };
+      this.leaderLocks.set(lockKey, { ownerId, expiresAt: now + ttlMs });
+      return { acquired: true, isNewLease: true };
     }
     if (existing.ownerId === ownerId) {
       existing.expiresAt = now + ttlMs;
-      return { acquired: true, fencingToken: existing.token };
+      return { acquired: true, isNewLease: false };
     }
-    return { acquired: false, fencingToken: 0 };
+    return { acquired: false, isNewLease: false };
   }
 
   async releaseLeaderLock(lockKey, ownerId) {
@@ -151,7 +140,6 @@ export class MemoryPubSub {
     this.emitter.removeAllListeners();
     this.rateBuckets.clear();
     this.leaderLocks.clear();
-    this.fenceCounters.clear();
   }
 }
 
@@ -241,15 +229,15 @@ export class RedisPubSub {
   async acquireLeaderLock(lockKey, ownerId, ttlMs = 10_000) {
     const res = await this.pub.eval(
       ACQUIRE_LEADER_LUA,
-      2,
+      1,
       `${LEADER_LOCK_PREFIX}${lockKey}`,
-      `${LEADER_FENCE_PREFIX}${lockKey}`,
       ownerId,
       ttlMs
     );
-    const acquired = Number(res?.[0]) === 1;
-    const fencingToken = Number(res?.[1]) || 0;
-    return { acquired, fencingToken };
+    return {
+      acquired: Number(res?.[0]) === 1,
+      isNewLease: Number(res?.[1]) === 1,
+    };
   }
 
   async releaseLeaderLock(lockKey, ownerId) {

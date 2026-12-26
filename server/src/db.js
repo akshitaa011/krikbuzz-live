@@ -373,7 +373,29 @@ export function createDatabase(dbPath = config.dbPath) {
       return mapMatchRow(stmts.getMatchById.get(id));
     },
     /**
-     * Immediately persists/activates a newly acquired fencing token before any ball is simulated,
+     * Atomically allocates the next durable, strictly monotonic fencing token in the database.
+     * Because the DB is the source of truth, a Redis restart or key eviction can NEVER reset
+     * the token below the stored leader_fence value.
+     */
+    allocateLeaderFence(matchId) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const matchRow = stmts.getMatchById.get(matchId);
+        if (!matchRow) {
+          throw new Error(`Match not found: ${matchId}`);
+        }
+        const currentFence = Number(matchRow.leader_fence || 0);
+        const nextFence = currentFence + 1;
+        stmts.updateMatchLeaderFence.run(nextFence, matchId, nextFence);
+        db.exec('COMMIT');
+        return nextFence;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    /**
+     * Immediately persists/activates an externally supplied fencing token before any ball is simulated,
      * closing the race window where an old leader could write before the new leader's first delivery.
      */
     activateLeaderFence(matchId, fencingToken) {
