@@ -6,6 +6,7 @@ const ABUSE_PATTERNS = [
   /\b(fuck|fucking|fucker|fuk|f\*ck|shit|shitty|bullshit|bitch|bastard|asshole|dickhead|dumbass|motherfucker|cunt|slut|whore)\b/i,
   /\b(idiot|moron|stupid\s+fool|loser|trash\s+player|garbage\s+fan|kill\s+yourself|kys|die\s+you|go\s+die|murder\s+you|rape)\b/i,
   /\b(nigger|faggot|retard|chutiya|madarchod|behenchod|bhosdike|harami|kamina|mc|bc)\b/i,
+  /\b(hope\s+.{0,40}\b(gets?\s+(seriously\s+)?(hurt|injured|killed)|breaks?\s+(his|her|their)\s+\w+|dies?))\b/i,
   /\b(scam|free\s+crypto|click\s+here\s+http|bit\.ly|telegram\s+tips|fixed\s+match\s+bet)\b/i,
 ];
 
@@ -45,7 +46,11 @@ export function getAiProviderInfo() {
   };
 }
 
-async function callLlm(systemPrompt, userPrompt, { timeoutMs = 4500, maxTokens = 200, temperature = 0.2 } = {}) {
+async function callLlm(
+  systemPrompt,
+  userPrompt,
+  { timeoutMs = 4500, maxTokens = 200, temperature = 0.2, jsonMode = false } = {}
+) {
   const provider = getActiveProvider();
   if (provider === 'grounded-local') return null;
 
@@ -58,6 +63,7 @@ async function callLlm(systemPrompt, userPrompt, { timeoutMs = 4500, maxTokens =
         config.ai.geminiModel
       )}:generateContent?key=${encodeURIComponent(config.ai.geminiApiKey)}`;
       const generationConfig = { temperature, maxOutputTokens: maxTokens };
+      if (jsonMode) generationConfig.responseMimeType = 'application/json';
       // Disable thinking tokens on Gemini 2.5 Flash so short live commentary/moderation stays sub-second and untruncated
       if (/^gemini-2\.5-flash/i.test(config.ai.geminiModel)) {
         generationConfig.thinkingConfig = { thinkingBudget: 0 };
@@ -169,9 +175,9 @@ export async function moderateChatMessage(text) {
   // Optional LLM moderation for subtle toxicity / threats
   if (getActiveProvider() !== 'grounded-local') {
     const verdict = await callLlm(
-      'You are a strict live cricket chat moderator. Reply ONLY with JSON: {"allowed": true} or {"allowed": false, "reason": "short reason"}. Block abuse, slurs, harassment, threats, hate speech, sexual content, or spam. Allow normal sports banter like "what a six!" or "great bowling!".',
+      'You are a strict live cricket chat moderator. Reply ONLY with JSON: {"allowed": true} or {"allowed": false, "reason": "short reason"}. Block abuse, slurs, harassment, threats, wishes of injury or harm, hate speech, sexual content, or spam. Allow normal sports banter like "what a six!" or "great bowling!".',
       `Message: ${JSON.stringify(raw)}`,
-      { timeoutMs: 2500, maxTokens: 60, temperature: 0 }
+      { timeoutMs: 5000, maxTokens: 100, temperature: 0, jsonMode: true }
     );
     if (verdict) {
       try {
@@ -304,7 +310,7 @@ export async function generateInningsSummary(inningsSummary) {
   const raw = await callLlm(
     'Summarize this cricket innings strictly from the JSON facts. Return ONLY valid JSON: {"summary": "one sentence", "highlights": ["point 1", "point 2", "point 3"]}. Never invent numbers or events.',
     JSON.stringify(facts),
-    { timeoutMs: 4500, maxTokens: 220, temperature: 0.2 }
+    { timeoutMs: 5500, maxTokens: 250, temperature: 0.2, jsonMode: true }
   );
 
   if (!raw) return fallback;
@@ -635,7 +641,7 @@ export async function answerMatchQuestion(question, facts) {
   const raw = await callLlm(
     systemPrompt,
     `Question: ${String(question).trim()}\nMatchFacts:\n${JSON.stringify(facts)}`,
-    { timeoutMs: 5500, maxTokens: 220, temperature: 0 }
+    { timeoutMs: 6500, maxTokens: 240, temperature: 0, jsonMode: true }
   );
 
   if (!raw) return { ...deterministic, engine: 'grounded-local-fallback' };
