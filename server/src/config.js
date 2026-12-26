@@ -69,6 +69,7 @@ export const config = {
   ballIntervalMs: Math.max(500, Number(process.env.BALL_INTERVAL_MS || 2500)),
   enableSimulator: process.env.ENABLE_SIMULATOR !== 'false',
   redisUrl: process.env.REDIS_URL || '',
+  requireRedis: process.env.REQUIRE_REDIS === 'true' || (isProd && Boolean(process.env.REDIS_URL)),
   clientDistDir: path.join(repoRoot, 'client', 'dist'),
   ai: {
     geminiApiKey: process.env.GEMINI_API_KEY || '',

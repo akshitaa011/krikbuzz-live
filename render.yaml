@@ -26,6 +26,8 @@ services:
           type: keyvalue
           name: krikbuzz-redis
           property: connectionString
+      - key: REQUIRE_REDIS
+        value: "true"
       - key: ADMIN_EMAIL
         value: admin@krikbuzz.local
       - key: ADMIN_PASSWORD
@@ -35,9 +37,10 @@ services:
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
 
-  # Managed Redis-compatible store (Valkey) for Pub/Sub fan-out & shared chat rate limiting
+  # Managed Redis-compatible store (Valkey) for Pub/Sub fan-out & shared chat rate limiting.
+  # Use noeviction so rate-limit keys (which expire via PEXPIRE) are never silently evicted under pressure.
   - type: keyvalue
     name: krikbuzz-redis
     plan: free
     ipAllowList: []
-    maxmemoryPolicy: allkeys-lru
+    maxmemoryPolicy: noeviction

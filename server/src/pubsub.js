@@ -95,8 +95,24 @@ export class MemoryPubSub {
 export class RedisPubSub {
   constructor(redisUrl) {
     this.mode = 'redis';
-    this.pub = new Redis(redisUrl, { maxRetriesPerRequest: 2, lazyConnect: true });
-    this.sub = new Redis(redisUrl, { maxRetriesPerRequest: 2, lazyConnect: true });
+    this.pub = new Redis(redisUrl, {
+      maxRetriesPerRequest: 2,
+      lazyConnect: true,
+      connectTimeout: 4000,
+      retryStrategy: (times) => (times > 2 ? null : Math.min(times * 200, 1000)),
+    });
+    this.sub = new Redis(redisUrl, {
+      maxRetriesPerRequest: 2,
+      lazyConnect: true,
+      connectTimeout: 4000,
+      retryStrategy: (times) => (times > 2 ? null : Math.min(times * 200, 1000)),
+    });
+    this.pub.on('error', (err) => {
+      this.lastError = err;
+    });
+    this.sub.on('error', (err) => {
+      this.lastError = err;
+    });
     this.handlers = new Map();
     this.sub.on('message', (channel, raw) => {
       const set = this.handlers.get(channel);
@@ -157,20 +173,29 @@ export class RedisPubSub {
   }
 
   async close() {
-    await Promise.allSettled([this.pub.quit(), this.sub.quit()]);
+    const closeClient = (c) => (c.status === 'ready' ? c.quit() : Promise.resolve(c.disconnect()));
+    await Promise.allSettled([closeClient(this.pub), closeClient(this.sub)]);
   }
 }
 
-export async function createPubSub(redisUrl = '') {
-  if (redisUrl) {
-    const redisBus = new RedisPubSub(redisUrl);
-    try {
-      await redisBus.connect();
-      return redisBus;
-    } catch (err) {
-      console.warn(`[pubsub] Redis unavailable (${err.message}), falling back to in-memory bus`);
-      await redisBus.close().catch(() => {});
+export async function createPubSub(redisUrl = '', { requireRedis = false } = {}) {
+  if (!redisUrl) {
+    if (requireRedis) {
+      throw new Error('REDIS_URL is required when REQUIRE_REDIS=true');
     }
+    return new MemoryPubSub();
   }
-  return new MemoryPubSub();
+
+  const redisBus = new RedisPubSub(redisUrl);
+  try {
+    await redisBus.connect();
+    return redisBus;
+  } catch (err) {
+    await redisBus.close().catch(() => {});
+    if (requireRedis) {
+      throw new Error(`Redis is required in production but unavailable: ${err.message}`);
+    }
+    console.warn(`[pubsub] Redis unavailable (${err.message}), falling back to in-memory bus`);
+    return new MemoryPubSub();
+  }
 }

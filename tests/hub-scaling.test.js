@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { WebSocket } from '../server/node_modules/ws/wrapper.mjs';
 import { createDatabase } from '../server/src/db.js';
-import { MemoryPubSub } from '../server/src/pubsub.js';
+import { MemoryPubSub, createPubSub } from '../server/src/pubsub.js';
 import { createWsHub } from '../server/src/wsHub.js';
 import { createMatchSimulator } from '../server/src/simulator.js';
 
@@ -83,4 +83,15 @@ test('G1 scaling: 2 WebSocket hub instances stay in sync via shared pub/sub bus'
   serverB.close();
   await sharedBus.close();
   db.close();
+});
+
+test('production Redis guardrail: fails fast when Redis is required but missing/unavailable', async () => {
+  await assert.rejects(
+    () => createPubSub('', { requireRedis: true }),
+    /REDIS_URL is required/
+  );
+  await assert.rejects(
+    () => createPubSub('redis://127.0.0.1:1', { requireRedis: true }),
+    /Redis is required in production/
+  );
 });

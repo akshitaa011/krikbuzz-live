@@ -9,7 +9,7 @@ import { getAiProviderInfo } from './ai.js';
 
 async function main() {
   const db = createDatabase(config.dbPath);
-  const pubsub = await createPubSub(config.redisUrl);
+  const pubsub = await createPubSub(config.redisUrl, { requireRedis: config.requireRedis });
   const server = http.createServer();
 
   const wsHub = createWsHub({
