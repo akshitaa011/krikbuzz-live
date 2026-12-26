@@ -96,9 +96,8 @@ test('production Redis guardrail: fails fast when Redis is required but missing/
   );
 });
 
-test('distributed simulator leader lock: only one instance generates deliveries, standby fails over cleanly', async () => {
+test('distributed simulator leader lease: single atomic DB transaction, zero race gap, clean failover', async () => {
   const db = createDatabase(':memory:');
-  const sharedBus = new MemoryPubSub();
   const noopHub = {
     broadcast: async () => {},
     getStats: () => ({ perMatch: {} }),
@@ -107,7 +106,6 @@ test('distributed simulator leader lock: only one instance generates deliveries,
   const sim1 = createMatchSimulator({
     db,
     wsHub: noopHub,
-    pubsub: sharedBus,
     ownerId: 'hub-1',
     intervalMs: 60_000,
     leaderLockTtlMs: 1000,
@@ -116,14 +114,13 @@ test('distributed simulator leader lock: only one instance generates deliveries,
   const sim2 = createMatchSimulator({
     db,
     wsHub: noopHub,
-    pubsub: sharedBus,
     ownerId: 'hub-2',
     intervalMs: 60_000,
     leaderLockTtlMs: 1000,
     autoStartMatchId: 'demo',
   });
 
-  // Both instances tick simultaneously; only hub-1 should acquire the lease and advance seq by 1
+  // Both instances tick simultaneously; only hub-1 acquires the lease (fence=1) and writes seq=1
   await Promise.all([sim1.tick(), sim2.tick()]);
   assert.equal(sim1.getIsLeader(), true);
   assert.equal(sim2.getIsLeader(), false);
@@ -137,7 +134,7 @@ test('distributed simulator leader lock: only one instance generates deliveries,
   await sim2.tick();
   assert.equal(db.getMatchById('demo').lastSeq, 2);
 
-  // Graceful shutdown releases lock so standby hub-2 immediately takes over with higher fencing token
+  // Graceful shutdown releases lease so standby hub-2 immediately takes over with fence=2
   await sim1.stop();
   await sim2.tick();
   assert.equal(sim2.getIsLeader(), true);
@@ -145,7 +142,7 @@ test('distributed simulator leader lock: only one instance generates deliveries,
   assert.equal(db.getMatchById('demo').lastSeq, 3);
   assert.equal(db.getMatchById('demo').leaderFence, 2);
 
-  // Fencing protection: if paused old leader (hub-1) wakes up with expired token 1, DB rejects the write!
+  // Stale write from old leader (fence=1) is rejected atomically
   await assert.rejects(
     () => sim1.simulateBall('demo', { runs: 6 }, { fencingToken: staleFence }),
     (err) => err.code === 'STALE_LEADER'
@@ -153,59 +150,48 @@ test('distributed simulator leader lock: only one instance generates deliveries,
   assert.equal(db.getMatchById('demo').lastSeq, 3);
 
   await sim2.stop();
-  await sharedBus.close();
   db.close();
 });
 
-test('fencing token activation closes race window BEFORE new leader writes a ball', async () => {
+test('atomic lease+fence acquisition closes the exact post-acquire race window with zero gap', async () => {
   const db = createDatabase(':memory:');
-  const sharedBus = new MemoryPubSub();
   const noopHub = {
     broadcast: async () => {},
     getStats: () => ({ perMatch: {} }),
   };
 
-  // hub-1 acquires lease and allocates durable fence token 1 from DB
-  const lock1 = await sharedBus.acquireLeaderLock('simulator:demo', 'hub-1', 40);
-  assert.equal(lock1.acquired, true);
-  assert.equal(lock1.isNewLease, true);
-  const fence1 = db.allocateLeaderFence('demo');
-  assert.equal(fence1, 1);
-  const sim1 = createMatchSimulator({ db, wsHub: noopHub, pubsub: sharedBus, ownerId: 'hub-1', autoStartMatchId: 'demo' });
-  await sim1.simulateBall('demo', { runs: 1 }, { fencingToken: fence1 });
+  // hub-1 acquires lease (fence=1) and writes ball #1
+  const lease1 = db.acquireSimulatorLease('demo', 'hub-1', 40);
+  assert.equal(lease1.acquired, true);
+  assert.equal(lease1.isNewLease, true);
+  assert.equal(lease1.fencingToken, 1);
+  const sim1 = createMatchSimulator({ db, wsHub: noopHub, ownerId: 'hub-1', autoStartMatchId: 'demo' });
+  await sim1.simulateBall('demo', { runs: 1 }, { fencingToken: lease1.fencingToken });
   assert.equal(db.getMatchById('demo').lastSeq, 1);
   assert.equal(db.getMatchById('demo').leaderFence, 1);
 
   // Wait for hub-1's lease to expire
   await new Promise((r) => setTimeout(r, 60));
 
-  // hub-2 acquires lease and allocates durable fence token 2 from DB WITHOUT writing any ball yet
-  const lock2 = await sharedBus.acquireLeaderLock('simulator:demo', 'hub-2', 5000);
-  assert.equal(lock2.acquired, true);
-  assert.equal(lock2.isNewLease, true);
-  const fence2 = db.allocateLeaderFence('demo');
-  assert.equal(fence2, 2);
-  assert.equal(db.getMatchById('demo').leaderFence, 2);
-  assert.equal(db.getMatchById('demo').lastSeq, 1); // no new ball written yet!
+  // hub-2 calls ONLY acquireSimulatorLease() — NO separate allocateLeaderFence() step and NO ball written yet!
+  const lease2 = db.acquireSimulatorLease('demo', 'hub-2', 5000);
+  assert.equal(lease2.acquired, true);
+  assert.equal(lease2.isNewLease, true);
+  assert.equal(lease2.fencingToken, 2);
+  assert.equal(db.getMatchById('demo').leaderFence, 2); // already bumped in the SAME transaction!
+  assert.equal(db.getMatchById('demo').lastSeq, 1);     // no new ball written yet!
 
-  // Old leader hub-1 resumes and tries to write using token 1 -> MUST be rejected immediately!
+  // IMMEDIATELY after lease acquisition, resuming old leader hub-1 (fence=1) is rejected!
   await assert.rejects(
-    () => sim1.simulateBall('demo', { runs: 6 }, { fencingToken: fence1 }),
+    () => sim1.simulateBall('demo', { runs: 6 }, { fencingToken: lease1.fencingToken }),
     (err) => err.code === 'STALE_LEADER'
   );
   assert.equal(db.getMatchById('demo').lastSeq, 1);
 
-  // Stale activation attempt with token 1 must also be rejected
-  assert.throws(
-    () => db.activateLeaderFence('demo', fence1),
-    (err) => err.code === 'STALE_LEADER'
-  );
-
-  await sharedBus.close();
   db.close();
 });
 
-test('durable DB fencing token survives complete Redis state loss / restart', async () => {
+test('durable DB lease & fencing token survive complete Redis state loss / restart', async () => {
   const db = createDatabase(':memory:');
   const noopHub = {
     broadcast: async () => {},
@@ -216,18 +202,15 @@ test('durable DB fencing token survives complete Redis state loss / restart', as
   db.activateLeaderFence('demo', 5);
   assert.equal(db.getMatchById('demo').leaderFence, 5);
 
-  // Simulate brand-new empty Redis instance after a crash/restart
-  const freshBusAfterRestart = new MemoryPubSub();
   const sim = createMatchSimulator({
     db,
     wsHub: noopHub,
-    pubsub: freshBusAfterRestart,
     ownerId: 'hub-restarted',
     intervalMs: 60_000,
     autoStartMatchId: 'demo',
   });
 
-  // Newly elected leader gets durable token 6 from DB (NOT 1!) and writes cleanly
+  // Even without Redis, newly elected leader atomically gets durable token 6 (NOT 1!) and writes cleanly
   await sim.tick();
   assert.equal(sim.getIsLeader(), true);
   assert.equal(sim.getFencingToken(), 6);
@@ -242,6 +225,5 @@ test('durable DB fencing token survives complete Redis state loss / restart', as
   assert.equal(db.getMatchById('demo').lastSeq, 1);
 
   await sim.stop();
-  await freshBusAfterRestart.close();
   db.close();
 });

@@ -37,7 +37,6 @@ function pickBowlerForOver(bowlingTeamCode, overNumber) {
 export function createMatchSimulator({
   db,
   wsHub,
-  pubsub = null,
   ownerId = 'sim-local',
   intervalMs = 2500,
   leaderLockTtlMs = Math.max(8000, intervalMs * 4),
@@ -47,7 +46,6 @@ export function createMatchSimulator({
   let running = false;
   let isLeader = false;
   let currentFencingToken = null;
-  const lockKey = `simulator:${autoStartMatchId}`;
 
   async function simulateBall(matchId, override = null, { forceLlm = false, fencingToken = null } = {}) {
     const match = db.getMatchById(matchId);
@@ -265,28 +263,19 @@ export function createMatchSimulator({
     if (running) return;
     running = true;
     try {
-      // Distributed leader lock (Redis lease) + DB-backed durable monotonic fencing token.
-      // Because the DB allocates the token on every new lease, Redis restarts/data loss
-      // can NEVER reset the fencing token below matches.leader_fence.
+      // Single atomic authority: acquire/renew lease AND bump monotonic fencing token
+      // inside ONE database transaction (zero cross-system race window with Redis).
       let fence = null;
-      if (pubsub?.acquireLeaderLock) {
-        const res = await pubsub.acquireLeaderLock(lockKey, ownerId, leaderLockTtlMs);
-        const acquired = typeof res === 'boolean' ? res : Boolean(res?.acquired);
-        if (!acquired) {
+      if (typeof db.acquireSimulatorLease === 'function') {
+        const lease = db.acquireSimulatorLease(autoStartMatchId, ownerId, leaderLockTtlMs);
+        if (!lease.acquired) {
           isLeader = false;
           currentFencingToken = null;
           return;
         }
-        const isNewLease = typeof res === 'object' ? Boolean(res?.isNewLease) : !isLeader;
-        if (isNewLease || currentFencingToken === null) {
-          if (typeof db.allocateLeaderFence === 'function') {
-            fence = db.allocateLeaderFence(autoStartMatchId);
-          } else if (typeof res === 'object' && res?.fencingToken) {
-            fence = res.fencingToken;
-          }
-          console.log(`[simulator] ${ownerId} acquired leader lock for match "${autoStartMatchId}" (fence=${fence})`);
-        } else {
-          fence = currentFencingToken;
+        fence = lease.fencingToken;
+        if (lease.isNewLease || !isLeader) {
+          console.log(`[simulator] ${ownerId} acquired leader lease for match "${autoStartMatchId}" (fence=${fence})`);
         }
         isLeader = true;
         currentFencingToken = fence;
@@ -322,8 +311,8 @@ export function createMatchSimulator({
       clearInterval(timer);
       timer = null;
     }
-    if (isLeader && pubsub?.releaseLeaderLock) {
-      await pubsub.releaseLeaderLock(lockKey, ownerId).catch(() => {});
+    if (isLeader && typeof db.releaseSimulatorLease === 'function') {
+      db.releaseSimulatorLease(autoStartMatchId, ownerId);
       isLeader = false;
       currentFencingToken = null;
     }

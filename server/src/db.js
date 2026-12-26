@@ -39,6 +39,8 @@ export function createDatabase(dbPath = config.dbPath) {
       status TEXT NOT NULL DEFAULT 'live',
       current_cycle INTEGER NOT NULL DEFAULT 1,
       last_seq INTEGER NOT NULL DEFAULT 0,
+      leader_owner TEXT,
+      leader_expires_at INTEGER NOT NULL DEFAULT 0,
       leader_fence INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
@@ -115,10 +117,16 @@ export function createDatabase(dbPath = config.dbPath) {
     );
   `);
 
-  // Safe migration for existing SQLite files created before leader_fence existed
+  // Safe migrations for existing SQLite files created before leader lease columns existed
   const matchCols = db.prepare('PRAGMA table_info(matches)').all();
   if (!matchCols.some((c) => c.name === 'leader_fence')) {
     db.exec('ALTER TABLE matches ADD COLUMN leader_fence INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!matchCols.some((c) => c.name === 'leader_owner')) {
+    db.exec('ALTER TABLE matches ADD COLUMN leader_owner TEXT');
+  }
+  if (!matchCols.some((c) => c.name === 'leader_expires_at')) {
+    db.exec('ALTER TABLE matches ADD COLUMN leader_expires_at INTEGER NOT NULL DEFAULT 0');
   }
 
   function mapBallRow(row) {
@@ -161,6 +169,8 @@ export function createDatabase(dbPath = config.dbPath) {
       status: row.status,
       currentCycle: row.current_cycle,
       lastSeq: row.last_seq,
+      leaderOwner: row.leader_owner || null,
+      leaderExpiresAt: Number(row.leader_expires_at || 0),
       leaderFence: row.leader_fence ?? 0,
       createdAt: row.created_at,
     };
@@ -230,6 +240,12 @@ export function createDatabase(dbPath = config.dbPath) {
     ),
     updateMatchLeaderFence: db.prepare(
       'UPDATE matches SET leader_fence = ? WHERE id = ? AND leader_fence < ?'
+    ),
+    updateMatchLeaderLease: db.prepare(
+      'UPDATE matches SET leader_owner = ?, leader_expires_at = ?, leader_fence = ? WHERE id = ?'
+    ),
+    clearMatchLeaderLease: db.prepare(
+      'UPDATE matches SET leader_owner = NULL, leader_expires_at = 0 WHERE id = ? AND leader_owner = ?'
     ),
     insertBall: db.prepare(`
       INSERT INTO balls (
@@ -371,6 +387,54 @@ export function createDatabase(dbPath = config.dbPath) {
     },
     getMatchById(id) {
       return mapMatchRow(stmts.getMatchById.get(id));
+    },
+    /**
+     * Single atomic authority for BOTH leader lease acquisition/renewal AND monotonic fencing token bump.
+     * Because lease ownership and leader_fence update happen inside ONE BEGIN IMMEDIATE transaction
+     * (no separate Redis round-trip), there is ZERO race window where a previous leader can slip a
+     * stale write in between acquiring the lease and updating the database fence.
+     */
+    acquireSimulatorLease(matchId, ownerId, ttlMs = 10_000, nowMs = Date.now()) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const matchRow = stmts.getMatchById.get(matchId);
+        if (!matchRow) {
+          throw new Error(`Match not found: ${matchId}`);
+        }
+        const currentOwner = matchRow.leader_owner || null;
+        const expiresAt = Number(matchRow.leader_expires_at || 0);
+        const currentFence = Number(matchRow.leader_fence || 0);
+        const now = Number(nowMs);
+        const nextExpiresAt = now + Math.max(1, Number(ttlMs) || 10_000);
+
+        if (!currentOwner || expiresAt <= now) {
+          const nextFence = currentFence + 1;
+          stmts.updateMatchLeaderLease.run(ownerId, nextExpiresAt, nextFence, matchId);
+          db.exec('COMMIT');
+          return { acquired: true, isNewLease: true, fencingToken: nextFence, expiresAt: nextExpiresAt };
+        }
+        if (currentOwner === ownerId) {
+          stmts.updateMatchLeaderLease.run(ownerId, nextExpiresAt, currentFence, matchId);
+          db.exec('COMMIT');
+          return { acquired: true, isNewLease: false, fencingToken: currentFence, expiresAt: nextExpiresAt };
+        }
+        db.exec('COMMIT');
+        return { acquired: false, isNewLease: false, fencingToken: 0, expiresAt };
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    releaseSimulatorLease(matchId, ownerId) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const info = stmts.clearMatchLeaderLease.run(matchId, ownerId);
+        db.exec('COMMIT');
+        return Number(info?.changes || 0) > 0;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
     },
     /**
      * Atomically allocates the next durable, strictly monotonic fencing token in the database.

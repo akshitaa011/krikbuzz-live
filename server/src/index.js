@@ -22,7 +22,6 @@ async function main() {
   const simulator = createMatchSimulator({
     db,
     wsHub,
-    pubsub,
     ownerId: config.instanceId,
     intervalMs: config.ballIntervalMs,
     autoStartMatchId: 'demo',
