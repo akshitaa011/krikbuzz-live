@@ -57,6 +57,11 @@ async function callLlm(systemPrompt, userPrompt, { timeoutMs = 4500, maxTokens =
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         config.ai.geminiModel
       )}:generateContent?key=${encodeURIComponent(config.ai.geminiApiKey)}`;
+      const generationConfig = { temperature, maxOutputTokens: maxTokens };
+      // Disable thinking tokens on Gemini 2.5 Flash so short live commentary/moderation stays sub-second and untruncated
+      if (/^gemini-2\.5-flash/i.test(config.ai.geminiModel)) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -64,12 +69,13 @@ async function callLlm(systemPrompt, userPrompt, { timeoutMs = 4500, maxTokens =
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: { temperature, maxOutputTokens: maxTokens },
+          generationConfig,
         }),
       });
       if (!res.ok) return null;
       const data = await res.json();
-      return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      return parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('').trim() || null;
     }
 
     const endpoint =
