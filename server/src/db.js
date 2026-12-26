@@ -228,6 +228,9 @@ export function createDatabase(dbPath = config.dbPath) {
     updateMatchSeqCycle: db.prepare(
       'UPDATE matches SET last_seq = ?, current_cycle = ?, status = ?, leader_fence = ? WHERE id = ?'
     ),
+    updateMatchLeaderFence: db.prepare(
+      'UPDATE matches SET leader_fence = ? WHERE id = ? AND leader_fence < ?'
+    ),
     insertBall: db.prepare(`
       INSERT INTO balls (
         match_id, seq, cycle, innings, over_number, ball_in_over, over_label,
@@ -368,6 +371,42 @@ export function createDatabase(dbPath = config.dbPath) {
     },
     getMatchById(id) {
       return mapMatchRow(stmts.getMatchById.get(id));
+    },
+    /**
+     * Immediately persists/activates a newly acquired fencing token before any ball is simulated,
+     * closing the race window where an old leader could write before the new leader's first delivery.
+     */
+    activateLeaderFence(matchId, fencingToken) {
+      const token = Number(fencingToken);
+      if (!Number.isFinite(token) || token < 0) {
+        const err = new Error(`Invalid leader fencing token: ${fencingToken}`);
+        err.code = 'STALE_LEADER';
+        throw err;
+      }
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const matchRow = stmts.getMatchById.get(matchId);
+        if (!matchRow) {
+          const err = new Error(`Match not found: ${matchId}`);
+          throw err;
+        }
+        const currentFence = Number(matchRow.leader_fence || 0);
+        if (token < currentFence) {
+          const err = new Error(
+            `Stale leader fencing token ${token} rejected during activation (current fence is ${currentFence})`
+          );
+          err.code = 'STALE_LEADER';
+          throw err;
+        }
+        if (token > currentFence) {
+          stmts.updateMatchLeaderFence.run(token, matchId, token);
+        }
+        db.exec('COMMIT');
+        return { activated: true, leaderFence: Math.max(currentFence, token) };
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
     },
     recordBall(ballData, nextCycle = null, nextStatus = 'live', fencingToken = null) {
       db.exec('BEGIN IMMEDIATE');

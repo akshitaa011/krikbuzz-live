@@ -156,3 +156,49 @@ test('distributed simulator leader lock: only one instance generates deliveries,
   await sharedBus.close();
   db.close();
 });
+
+test('fencing token activation closes race window BEFORE new leader writes a ball', async () => {
+  const db = createDatabase(':memory:');
+  const sharedBus = new MemoryPubSub();
+  const noopHub = {
+    broadcast: async () => {},
+    getStats: () => ({ perMatch: {} }),
+  };
+
+  // hub-1 acquires token 1 and writes ball #1
+  const lock1 = await sharedBus.acquireLeaderLock('simulator:demo', 'hub-1', 40);
+  assert.equal(lock1.acquired, true);
+  assert.equal(lock1.fencingToken, 1);
+  db.activateLeaderFence('demo', lock1.fencingToken);
+  const sim1 = createMatchSimulator({ db, wsHub: noopHub, pubsub: sharedBus, ownerId: 'hub-1', autoStartMatchId: 'demo' });
+  await sim1.simulateBall('demo', { runs: 1 }, { fencingToken: lock1.fencingToken });
+  assert.equal(db.getMatchById('demo').lastSeq, 1);
+  assert.equal(db.getMatchById('demo').leaderFence, 1);
+
+  // Wait for hub-1's lease to expire
+  await new Promise((r) => setTimeout(r, 60));
+
+  // hub-2 acquires token 2 and ACTIVATES it in DB WITHOUT writing any ball yet
+  const lock2 = await sharedBus.acquireLeaderLock('simulator:demo', 'hub-2', 5000);
+  assert.equal(lock2.acquired, true);
+  assert.equal(lock2.fencingToken, 2);
+  const act = db.activateLeaderFence('demo', lock2.fencingToken);
+  assert.equal(act.leaderFence, 2);
+  assert.equal(db.getMatchById('demo').lastSeq, 1); // no new ball written yet!
+
+  // Old leader hub-1 resumes and tries to write using token 1 -> MUST be rejected immediately!
+  await assert.rejects(
+    () => sim1.simulateBall('demo', { runs: 6 }, { fencingToken: lock1.fencingToken }),
+    (err) => err.code === 'STALE_LEADER'
+  );
+  assert.equal(db.getMatchById('demo').lastSeq, 1);
+
+  // Stale activation attempt with token 1 must also be rejected
+  assert.throws(
+    () => db.activateLeaderFence('demo', lock1.fencingToken),
+    (err) => err.code === 'STALE_LEADER'
+  );
+
+  await sharedBus.close();
+  db.close();
+});

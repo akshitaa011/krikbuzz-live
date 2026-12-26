@@ -271,12 +271,21 @@ export function createMatchSimulator({
         const res = await pubsub.acquireLeaderLock(lockKey, ownerId, leaderLockTtlMs);
         const acquired = typeof res === 'boolean' ? res : Boolean(res?.acquired);
         fence = typeof res === 'object' && res?.fencingToken ? res.fencingToken : null;
-        if (acquired && !isLeader) {
+        if (!acquired) {
+          isLeader = false;
+          currentFencingToken = null;
+          return;
+        }
+        // Immediately activate fencing token in DB BEFORE simulating any ball so an expired leader
+        // cannot slip a stale write in between lease acquisition and the new leader's first write.
+        if (fence !== null && typeof db.activateLeaderFence === 'function') {
+          db.activateLeaderFence(autoStartMatchId, fence);
+        }
+        if (!isLeader) {
           console.log(`[simulator] ${ownerId} acquired leader lock for match "${autoStartMatchId}" (fence=${fence})`);
         }
-        isLeader = acquired;
-        currentFencingToken = acquired ? fence : null;
-        if (!acquired) return;
+        isLeader = true;
+        currentFencingToken = fence;
       }
 
       // Loop continuously with no multi-tick pause so cadence always stays <= 3s
