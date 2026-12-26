@@ -2,9 +2,10 @@ services:
   - type: web
     name: krikbuzz-live
     runtime: docker
-    # Starter plan enables a persistent disk for SQLite.
-    # For multi-instance horizontal scaling, replace SQLite+disk with managed PostgreSQL.
+    # Starter plan enables a persistent disk for SQLite (strictly single-instance!).
+    # Do NOT scale numInstances > 1 while using SQLite — migrate to managed PostgreSQL first.
     plan: starter
+    numInstances: 1
     healthCheckPath: /api/health
     disk:
       name: krikbuzz-sqlite-data

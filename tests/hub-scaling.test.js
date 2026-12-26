@@ -127,17 +127,29 @@ test('distributed simulator leader lock: only one instance generates deliveries,
   await Promise.all([sim1.tick(), sim2.tick()]);
   assert.equal(sim1.getIsLeader(), true);
   assert.equal(sim2.getIsLeader(), false);
+  const staleFence = sim1.getFencingToken();
+  assert.equal(staleFence, 1);
   assert.equal(db.getMatchById('demo').lastSeq, 1);
+  assert.equal(db.getMatchById('demo').leaderFence, 1);
 
   // Subsequent concurrent tick still produces exactly 1 more ball (no duplicate/double speed)
   await sim1.tick();
   await sim2.tick();
   assert.equal(db.getMatchById('demo').lastSeq, 2);
 
-  // Graceful shutdown releases lock so standby hub-2 immediately takes over
+  // Graceful shutdown releases lock so standby hub-2 immediately takes over with higher fencing token
   await sim1.stop();
   await sim2.tick();
   assert.equal(sim2.getIsLeader(), true);
+  assert.equal(sim2.getFencingToken(), 2);
+  assert.equal(db.getMatchById('demo').lastSeq, 3);
+  assert.equal(db.getMatchById('demo').leaderFence, 2);
+
+  // Fencing protection: if paused old leader (hub-1) wakes up with expired token 1, DB rejects the write!
+  await assert.rejects(
+    () => sim1.simulateBall('demo', { runs: 6 }, { fencingToken: staleFence }),
+    (err) => err.code === 'STALE_LEADER'
+  );
   assert.equal(db.getMatchById('demo').lastSeq, 3);
 
   await sim2.stop();

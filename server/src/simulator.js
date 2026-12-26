@@ -46,9 +46,10 @@ export function createMatchSimulator({
   let timer = null;
   let running = false;
   let isLeader = false;
+  let currentFencingToken = null;
   const lockKey = `simulator:${autoStartMatchId}`;
 
-  async function simulateBall(matchId, override = null, { forceLlm = false } = {}) {
+  async function simulateBall(matchId, override = null, { forceLlm = false, fencingToken = null } = {}) {
     const match = db.getMatchById(matchId);
     if (!match) {
       throw new Error(`Match '${matchId}' not found`);
@@ -61,7 +62,7 @@ export function createMatchSimulator({
     // If previous cycle is completed, seamlessly start a new cycle with monotonically increasing seq!
     if (sb.innings2Completed) {
       cycle += 1;
-      db.advanceMatchCycle(matchId, cycle);
+      db.advanceMatchCycle(matchId, cycle, fencingToken);
       cycleBalls = [];
       sb = computeScoreboard({ ...match, currentCycle: cycle }, [], cycle);
       await wsHub.broadcast(matchId, {
@@ -167,7 +168,8 @@ export function createMatchSimulator({
         commentary: null, // Generated asynchronously so live feed is NEVER blocked!
       },
       cycle,
-      'live'
+      'live',
+      fencingToken
     );
 
     const updatedBalls = [...cycleBalls, savedBall];
@@ -263,19 +265,29 @@ export function createMatchSimulator({
     if (running) return;
     running = true;
     try {
-      // Distributed leader lock ensures only one instance drives the match simulator
+      // Distributed leader lock with monotonic fencing token ensures only one live leader writes deliveries.
+      let fence = null;
       if (pubsub?.acquireLeaderLock) {
-        const acquired = await pubsub.acquireLeaderLock(lockKey, ownerId, leaderLockTtlMs);
+        const res = await pubsub.acquireLeaderLock(lockKey, ownerId, leaderLockTtlMs);
+        const acquired = typeof res === 'boolean' ? res : Boolean(res?.acquired);
+        fence = typeof res === 'object' && res?.fencingToken ? res.fencingToken : null;
         if (acquired && !isLeader) {
-          console.log(`[simulator] ${ownerId} acquired leader lock for match "${autoStartMatchId}"`);
+          console.log(`[simulator] ${ownerId} acquired leader lock for match "${autoStartMatchId}" (fence=${fence})`);
         }
         isLeader = acquired;
+        currentFencingToken = acquired ? fence : null;
         if (!acquired) return;
       }
 
       // Loop continuously with no multi-tick pause so cadence always stays <= 3s
-      await simulateBall(autoStartMatchId);
+      await simulateBall(autoStartMatchId, null, { fencingToken: fence });
     } catch (err) {
+      if (err?.code === 'STALE_LEADER') {
+        console.warn(`[simulator] ${ownerId} dropped stale write: ${err.message}`);
+        isLeader = false;
+        currentFencingToken = null;
+        return;
+      }
       console.error('[simulator] tick failed:', err.message);
     } finally {
       running = false;
@@ -300,8 +312,16 @@ export function createMatchSimulator({
     if (isLeader && pubsub?.releaseLeaderLock) {
       await pubsub.releaseLeaderLock(lockKey, ownerId).catch(() => {});
       isLeader = false;
+      currentFencingToken = null;
     }
   }
 
-  return { simulateBall, start, stop, tick, getIsLeader: () => isLeader };
+  return {
+    simulateBall,
+    start,
+    stop,
+    tick,
+    getIsLeader: () => isLeader,
+    getFencingToken: () => currentFencingToken,
+  };
 }

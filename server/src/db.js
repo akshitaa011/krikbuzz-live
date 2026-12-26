@@ -39,6 +39,7 @@ export function createDatabase(dbPath = config.dbPath) {
       status TEXT NOT NULL DEFAULT 'live',
       current_cycle INTEGER NOT NULL DEFAULT 1,
       last_seq INTEGER NOT NULL DEFAULT 0,
+      leader_fence INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
 
@@ -114,6 +115,12 @@ export function createDatabase(dbPath = config.dbPath) {
     );
   `);
 
+  // Safe migration for existing SQLite files created before leader_fence existed
+  const matchCols = db.prepare('PRAGMA table_info(matches)').all();
+  if (!matchCols.some((c) => c.name === 'leader_fence')) {
+    db.exec('ALTER TABLE matches ADD COLUMN leader_fence INTEGER NOT NULL DEFAULT 0');
+  }
+
   function mapBallRow(row) {
     if (!row) return null;
     return {
@@ -154,6 +161,7 @@ export function createDatabase(dbPath = config.dbPath) {
       status: row.status,
       currentCycle: row.current_cycle,
       lastSeq: row.last_seq,
+      leaderFence: row.leader_fence ?? 0,
       createdAt: row.created_at,
     };
   }
@@ -217,7 +225,9 @@ export function createDatabase(dbPath = config.dbPath) {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO NOTHING
     `),
-    updateMatchSeqCycle: db.prepare('UPDATE matches SET last_seq = ?, current_cycle = ?, status = ? WHERE id = ?'),
+    updateMatchSeqCycle: db.prepare(
+      'UPDATE matches SET last_seq = ?, current_cycle = ?, status = ?, leader_fence = ? WHERE id = ?'
+    ),
     insertBall: db.prepare(`
       INSERT INTO balls (
         match_id, seq, cycle, innings, over_number, ball_in_over, over_label,
@@ -359,11 +369,25 @@ export function createDatabase(dbPath = config.dbPath) {
     getMatchById(id) {
       return mapMatchRow(stmts.getMatchById.get(id));
     },
-    recordBall(ballData, nextCycle = null, nextStatus = 'live') {
+    recordBall(ballData, nextCycle = null, nextStatus = 'live', fencingToken = null) {
       db.exec('BEGIN IMMEDIATE');
       try {
         const matchRow = stmts.getMatchById.get(ballData.matchId);
         if (!matchRow) throw new Error(`Match not found: ${ballData.matchId}`);
+        const currentFence = Number(matchRow.leader_fence || 0);
+        let nextFence = currentFence;
+        if (fencingToken !== null && fencingToken !== undefined) {
+          const token = Number(fencingToken);
+          if (!Number.isFinite(token) || token < currentFence) {
+            const err = new Error(
+              `Stale leader fencing token ${fencingToken} rejected (current fence is ${currentFence})`
+            );
+            err.code = 'STALE_LEADER';
+            throw err;
+          }
+          nextFence = Math.max(currentFence, token);
+        }
+
         const maxRow = stmts.getMaxSeq.get(ballData.matchId);
         const seq = Math.max(matchRow.last_seq, maxRow.max_seq) + 1;
         const cycle = ballData.cycle ?? matchRow.current_cycle;
@@ -393,7 +417,7 @@ export function createDatabase(dbPath = config.dbPath) {
         );
 
         const updatedCycle = nextCycle !== null ? nextCycle : cycle;
-        stmts.updateMatchSeqCycle.run(seq, updatedCycle, nextStatus, ballData.matchId);
+        stmts.updateMatchSeqCycle.run(seq, updatedCycle, nextStatus, nextFence, ballData.matchId);
         db.exec('COMMIT');
 
         return {
@@ -411,10 +435,33 @@ export function createDatabase(dbPath = config.dbPath) {
         throw err;
       }
     },
-    advanceMatchCycle(matchId, newCycle) {
-      const matchRow = stmts.getMatchById.get(matchId);
-      if (!matchRow) return;
-      stmts.updateMatchSeqCycle.run(matchRow.last_seq, newCycle, 'live', matchId);
+    advanceMatchCycle(matchId, newCycle, fencingToken = null) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const matchRow = stmts.getMatchById.get(matchId);
+        if (!matchRow) {
+          db.exec('COMMIT');
+          return;
+        }
+        const currentFence = Number(matchRow.leader_fence || 0);
+        let nextFence = currentFence;
+        if (fencingToken !== null && fencingToken !== undefined) {
+          const token = Number(fencingToken);
+          if (!Number.isFinite(token) || token < currentFence) {
+            const err = new Error(
+              `Stale leader fencing token ${fencingToken} rejected (current fence is ${currentFence})`
+            );
+            err.code = 'STALE_LEADER';
+            throw err;
+          }
+          nextFence = Math.max(currentFence, token);
+        }
+        stmts.updateMatchSeqCycle.run(matchRow.last_seq, newCycle, 'live', nextFence, matchId);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
     },
     updateBallCommentary(matchId, seq, commentary) {
       stmts.updateBallCommentary.run(commentary, matchId, seq);
