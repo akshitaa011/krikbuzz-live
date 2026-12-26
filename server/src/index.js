@@ -31,8 +31,9 @@ async function main() {
 
   server.listen(config.port, config.host, () => {
     const aiInfo = getAiProviderInfo();
+    const displayHost = config.host === '0.0.0.0' || config.host === '::' ? 'localhost' : config.host;
     console.log(
-      `[krikbuzz-live] ${config.instanceId} listening on http://${config.host}:${config.port} (ws: /ws, pubsub: ${pubsub.mode}, ai: ${aiInfo.provider})`
+      `[krikbuzz-live] ${config.instanceId} listening on http://${displayHost}:${config.port} (bind: ${config.host}, ws: /ws, pubsub: ${pubsub.mode}, ai: ${aiInfo.provider})`
     );
     if (config.enableSimulator) {
       simulator.start();
