@@ -15,6 +15,7 @@ import {
   moderateChatMessage,
   answerMatchQuestion,
   generateInningsSummary,
+  generateBallCommentary,
 } from '../server/src/ai.js';
 
 test('auth: scrypt password hashing and JWT tamper detection', () => {
@@ -109,6 +110,12 @@ test('AI guardrails: numeric verification, grounded Q&A, refusals, and innings s
   const summary = await generateInningsSummary(sb.innings1);
   assert.equal(summary.highlights.length, 3);
   assert.match(summary.summary, /6\/1/);
+
+  // Ball-only commentary must work with just delivery fields (no scoreboard passed)
+  const comm = await generateBallCommentary(balls[0], { skipLlm: true });
+  assert.match(comm, /Rohit Sharma/);
+  assert.match(comm, /Mitchell Starc/);
+  assert.match(comm, /SIX/);
 });
 
 test('moderation: allows sports banter and blocks abuse/profanity/spam', async () => {

@@ -13,7 +13,7 @@ async function startTestServer() {
   const db = createDatabase(':memory:');
   const pubsub = new MemoryPubSub();
   const server = http.createServer();
-  const wsHub = createWsHub({ server, db, pubsub, instanceId: 'test-hub' });
+  const wsHub = createWsHub({ server, db, pubsub, instanceId: 'test-hub', replayBatchSize: 2 });
   const simulator = createMatchSimulator({ db, wsHub, intervalMs: 60_000, autoStartMatchId: 'demo' });
   const app = createApp({ db, wsHub, simulator, pubsub });
   server.on('request', app);
@@ -91,7 +91,24 @@ test('full contract: auth/roles, 50-client WS fan-out (<1s), replay, predictions
       403
     );
 
-    // 4. Predictions before over 1 starts + duplicate check
+    // 4. Predictions: reject future over (over 5) and future innings (innings 2) before over 1 starts!
+    const futureOverPred = await apiJson(`${srv.baseUrl}/api/matches/demo/predictions`, {
+      method: 'POST',
+      token: fanToken,
+      body: { innings: 1, over: 5, bucket: '6-10' },
+    });
+    assert.equal(futureOverPred.status, 409);
+    assert.equal(futureOverPred.data.code, 'INVALID_PREDICTION_WINDOW');
+
+    const futureInningsPred = await apiJson(`${srv.baseUrl}/api/matches/demo/predictions`, {
+      method: 'POST',
+      token: fanToken,
+      body: { innings: 2, over: 1, bucket: '6-10' },
+    });
+    assert.equal(futureInningsPred.status, 409);
+    assert.equal(futureInningsPred.data.code, 'INVALID_PREDICTION_WINDOW');
+
+    // Predictions before over 1 starts + duplicate check
     const pred1 = await apiJson(`${srv.baseUrl}/api/matches/demo/predictions`, {
       method: 'POST',
       token: fanToken,
@@ -181,18 +198,31 @@ test('full contract: auth/roles, 50-client WS fan-out (<1s), replay, predictions
       sinceRes.data.balls.map((b) => b.seq),
       [3, 4, 5, 6]
     );
+    // Explicit pagination check
+    const page1 = await apiJson(`${srv.baseUrl}/api/matches/demo/balls?since=0&limit=2`);
+    assert.equal(page1.data.balls.length, 2);
+    assert.equal(page1.data.hasMore, true);
+    assert.equal(page1.data.nextSince, 2);
 
-    // 8. WebSocket reconnect replay contract: connect with ?since=2, receive [3,4,5,6] in order BEFORE live seq 7!
+    // 8. WebSocket reconnect replay contract: paginated batchSize=2 still replays ALL [3,4,5,6] in order + scoreboard on synced!
     const replayedSeqs = [];
+    let syncedMsg = null;
     const reconnectWs = new WebSocket(`${srv.wsUrl}?matchId=demo&since=2`);
     await new Promise((resolve) => {
       reconnectWs.on('message', (raw) => {
         const msg = JSON.parse(String(raw));
         if (msg.type === 'ball') replayedSeqs.push(msg.seq);
-        if (msg.type === 'synced') resolve();
+        if (msg.type === 'synced') {
+          syncedMsg = msg;
+          resolve();
+        }
       });
     });
     assert.deepEqual(replayedSeqs, [3, 4, 5, 6]);
+    assert.equal(syncedMsg.replayedCount, 4);
+    assert.ok(syncedMsg.scoreboard, 'synced message must include authoritative scoreboard');
+    assert.equal(syncedMsg.scoreboard.runs, 8);
+    assert.equal(syncedMsg.scoreboard.overs, '1.0');
 
     // Trigger live ball seq 7 and verify it arrives after replay
     const wait7 = new Promise((resolve) => {

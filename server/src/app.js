@@ -7,48 +7,16 @@ import { createAuthMiddleware, sanitizeUser, signToken, verifyPassword } from '.
 import { PREDICTION_BUCKETS, buildMatchFacts, computeScoreboard } from './cricket.js';
 import { answerMatchQuestion, getAiProviderInfo, moderateChatMessage } from './ai.js';
 
-class SlidingWindowRateLimiter {
-  constructor(maxRequests, windowMs) {
-    this.maxRequests = maxRequests;
-    this.windowMs = windowMs;
-    this.buckets = new Map();
-  }
-
-  check(key) {
-    const now = Date.now();
-    const cutoff = now - this.windowMs;
-    const prev = this.buckets.get(key) || [];
-    const active = prev.filter((ts) => ts > cutoff);
-
-    if (active.length >= this.maxRequests) {
-      this.buckets.set(key, active);
-      const oldest = active[0];
-      const retryAfterMs = Math.max(100, this.windowMs - (now - oldest));
-      return {
-        allowed: false,
-        remaining: 0,
-        retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
-      };
-    }
-
-    active.push(now);
-    this.buckets.set(key, active);
-    return {
-      allowed: true,
-      remaining: this.maxRequests - active.length,
-      retryAfterSeconds: 0,
-    };
-  }
-}
-
 export function createApp({ db, wsHub, simulator, pubsub }) {
   const app = express();
   app.use(cors());
   app.use(express.json({ limit: '100kb' }));
 
   const { optionalAuth, requireAuth, requireRole } = createAuthMiddleware((id) => db.getUserById(id));
-  const chatLimiter = new SlidingWindowRateLimiter(5, 10_000); // M5: 5 messages per 10 seconds
-  const askLimiter = new SlidingWindowRateLimiter(20, 60_000);
+  const checkSharedRateLimit = (key, max, windowMs) =>
+    pubsub?.checkRateLimit
+      ? pubsub.checkRateLimit(key, max, windowMs)
+      : Promise.resolve({ allowed: true, remaining: max, retryAfterSeconds: 0 });
 
   function getMatchAndScoreboard(matchId) {
     const match = db.getMatchById(matchId);
@@ -150,9 +118,23 @@ export function createApp({ db, wsHub, simulator, pubsub }) {
     if (!Number.isFinite(since) || since < 0) {
       return res.status(400).json({ error: 'Query param "since" must be a non-negative integer.' });
     }
-    const limit = req.query.limit !== undefined ? Number(req.query.limit) : 1000;
-    const balls = db.getBallsSince(req.params.id, Math.floor(since), limit);
-    res.json({ balls });
+    const safeSince = Math.floor(since);
+    if (req.query.limit !== undefined && req.query.limit !== '') {
+      const requestedLimit = Number(req.query.limit);
+      if (!Number.isFinite(requestedLimit) || requestedLimit < 1) {
+        return res.status(400).json({ error: 'Query param "limit" must be a positive integer.' });
+      }
+      const pageSize = Math.min(5000, Math.floor(requestedLimit));
+      const rows = db.getBallsSince(req.params.id, safeSince, pageSize + 1);
+      const hasMore = rows.length > pageSize;
+      const balls = hasMore ? rows.slice(0, pageSize) : rows;
+      const nextSince = balls.length > 0 ? balls[balls.length - 1].seq : safeSince;
+      return res.json({ balls, hasMore, nextSince });
+    }
+    // No limit param: paginate internally so contract always returns EVERY ball after seq
+    const balls = db.getAllBallsSince(req.params.id, safeSince, 1000);
+    const nextSince = balls.length > 0 ? balls[balls.length - 1].seq : safeSince;
+    return res.json({ balls, hasMore: false, nextSince });
   });
 
   // Predictions
@@ -190,7 +172,19 @@ export function createApp({ db, wsHub, simulator, pubsub }) {
     }
 
     const sb = data.scoreboard;
-    // Server-side over lock enforcement
+    // Strict server-side window enforcement:
+    // 1. Only the currently active innings can accept predictions.
+    // 2. Only the single NEXT upcoming (unstarted) over can accept predictions.
+    // 3. Once the first ball of that over is bowled, predictions lock.
+    const openPred = sb.openPrediction;
+    if (sb.innings2Completed || !openPred) {
+      return res.status(409).json({
+        error: 'Predictions are currently closed because no upcoming over is open in the active innings.',
+        code: 'OVER_LOCKED',
+        openPrediction: null,
+      });
+    }
+
     const targetInn = innings === 2 ? sb.innings2 : sb.innings1;
     const overEntry = targetInn.overTotals.find((o) => o.over === over);
     const hasStarted = Boolean(overEntry && overEntry.balls && overEntry.balls.length > 0);
@@ -199,11 +193,19 @@ export function createApp({ db, wsHub, simulator, pubsub }) {
     const currentOverInTargetInn = Math.floor(targetInn.legalBalls / 6) + 1;
     const isPastOver = targetInn.legalBalls > 0 && over < currentOverInTargetInn;
 
-    if (sb.innings2Completed || isPastInnings || hasStarted || isCompletedOver || isPastOver) {
+    if (isPastInnings || hasStarted || isCompletedOver || isPastOver) {
       return res.status(409).json({
         error: `Predictions are locked for innings ${innings}, over ${over} because it has already started or finished.`,
         code: 'OVER_LOCKED',
-        openPrediction: sb.openPrediction,
+        openPrediction: openPred,
+      });
+    }
+
+    if (innings !== openPred.innings || over !== openPred.over) {
+      return res.status(409).json({
+        error: `Only the next upcoming over (${openPred.label}) in the active innings is open for predictions.`,
+        code: 'INVALID_PREDICTION_WINDOW',
+        openPrediction: openPred,
       });
     }
 
@@ -253,8 +255,8 @@ export function createApp({ db, wsHub, simulator, pubsub }) {
       return res.status(400).json({ error: 'Chat message text is required.' });
     }
 
-    // M5: 5 messages per 10 seconds per user
-    const rate = chatLimiter.check(`${req.params.id}:${req.user.id}`);
+    // M5: 5 messages per 10 seconds per user (shared via Redis when configured)
+    const rate = await checkSharedRateLimit(`chat:${req.params.id}:${req.user.id}`, 5, 10_000);
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSeconds));
       return res.status(429).json({
@@ -305,7 +307,7 @@ export function createApp({ db, wsHub, simulator, pubsub }) {
     }
 
     const limiterKey = req.user?.id || req.ip || 'anon';
-    const rate = askLimiter.check(limiterKey);
+    const rate = await checkSharedRateLimit(`ask:${limiterKey}`, 20, 60_000);
     if (!rate.allowed) {
       return res.status(429).json({
         error: `Too many questions. Please wait ${rate.retryAfterSeconds}s.`,

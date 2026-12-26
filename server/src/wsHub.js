@@ -1,17 +1,18 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { URL } from 'node:url';
+import { computeScoreboard } from './cricket.js';
 
 /**
- * WebSocket Hub with race-free replay-before-live delivery and pub/sub fan-out.
+ * WebSocket Hub with race-free, paginated replay-before-live delivery and pub/sub fan-out.
  *
  * Replay guarantee (for reconnecting clients):
  * 1. Register client state in room with `replaying = true` and a live buffer queue.
- * 2. Read all persisted balls with `seq > since` ordered ASC by `seq`.
+ * 2. Paginate through ALL persisted balls with `seq > since` ordered ASC by `seq`.
  * 3. Emit every replayed ball strictly in ascending order while recording `lastSentSeq`.
  * 4. Drain buffered live balls, skipping any `seq <= lastSentSeq` to prevent duplicates.
- * 5. Switch `replaying = false` so subsequent live events stream immediately.
+ * 5. Emit `synced` with the authoritative current scoreboard and switch `replaying = false`.
  */
-export function createWsHub({ server, db, pubsub, instanceId = 'hub-1' }) {
+export function createWsHub({ server, db, pubsub, instanceId = 'hub-1', replayBatchSize = 1000 }) {
   const wss = new WebSocketServer({ server, path: '/ws' });
   const rooms = new Map(); // matchId -> Set<ClientState>
   const roomUnsubs = new Map(); // matchId -> unsubscribe fn
@@ -66,20 +67,33 @@ export function createWsHub({ server, db, pubsub, instanceId = 'hub-1' }) {
     client.replaying = true;
     client.buffer = [];
     const safeSince = Number.isFinite(sinceSeq) && sinceSeq >= 0 ? Math.floor(sinceSeq) : 0;
+    const batchSize = Math.min(5000, Math.max(1, Number(replayBatchSize) || 1000));
     client.lastSentSeq = Math.max(client.lastSentSeq, safeSince);
 
-    const missedBalls = db.getBallsSince(matchId, safeSince, 5000);
-    for (const ball of missedBalls) {
-      if (client.ws.readyState !== WebSocket.OPEN) break;
-      if (ball.seq <= client.lastSentSeq) continue;
-      client.lastSentSeq = ball.seq;
-      safeSend(client.ws, {
-        type: 'ball',
-        matchId,
-        seq: ball.seq,
-        isReplay: true,
-        ...ball,
-      });
+    let cursor = safeSince;
+    let replayedCount = 0;
+
+    // Paginate through ALL missed balls in strict ascending order (no 5,000-ball cap)
+    while (client.ws.readyState === WebSocket.OPEN) {
+      const batch = db.getBallsSince(matchId, cursor, batchSize);
+      if (batch.length === 0) break;
+
+      for (const ball of batch) {
+        if (client.ws.readyState !== WebSocket.OPEN) break;
+        cursor = ball.seq;
+        if (ball.seq <= client.lastSentSeq) continue;
+        client.lastSentSeq = ball.seq;
+        replayedCount += 1;
+        safeSend(client.ws, {
+          type: 'ball',
+          matchId,
+          seq: ball.seq,
+          isReplay: true,
+          ...ball,
+        });
+      }
+
+      if (batch.length < batchSize) break;
     }
 
     // Drain events buffered during DB replay while deduplicating seq
@@ -96,11 +110,17 @@ export function createWsHub({ server, db, pubsub, instanceId = 'hub-1' }) {
       safeSend(client.ws, evt);
     }
 
+    const match = db.getMatchById(matchId);
+    const scoreboard = match
+      ? computeScoreboard(match, db.getBallsForCycle(matchId, match.currentCycle), match.currentCycle)
+      : null;
+
     safeSend(client.ws, {
       type: 'synced',
       matchId,
       lastSeq: client.lastSentSeq,
-      replayedCount: missedBalls.length,
+      replayedCount,
+      scoreboard,
       instanceId,
     });
   }

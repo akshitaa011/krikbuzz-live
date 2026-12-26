@@ -66,6 +66,15 @@ test('G1 scaling: 2 WebSocket hub instances stay in sync via shared pub/sub bus'
   assert.equal(msgB.runs, 6);
   assert.ok(elapsed < 1000, `Cross-hub fan-out took ${elapsed}ms (>1000ms)`);
 
+  // Shared rate limiter enforces 5 messages / 10s globally across both hubs
+  const rlKey = 'chat:demo:shared-user';
+  for (let i = 0; i < 5; i++) {
+    const r = await sharedBus.checkRateLimit(rlKey, 5, 10_000);
+    assert.equal(r.allowed, true);
+  }
+  const blocked = await sharedBus.checkRateLimit(rlKey, 5, 10_000);
+  assert.equal(blocked.allowed, false);
+
   wsA.close();
   wsB.close();
   await hubA.close();

@@ -348,7 +348,7 @@ export function computeScoreboard(match, balls, cycle = null) {
     ? null
     : Math.floor(nextState.legalBalls / 6) + 1;
 
-  // Open prediction over is the NEXT over that has NOT started yet
+  // Open prediction window is strictly the NEXT unstarted over of the active innings
   let openPrediction = null;
   if (nextInnings === 1 && !inn1.completed) {
     const currentOver1 = Math.floor(inn1.legalBalls / 6) + 1;
@@ -356,8 +356,6 @@ export function computeScoreboard(match, balls, cycle = null) {
     const candidateOver = currentStarted ? currentOver1 + 1 : currentOver1;
     if (candidateOver <= oversPerInnings) {
       openPrediction = { innings: 1, over: candidateOver, label: `Inn 1 · Over ${candidateOver}` };
-    } else if (oversPerInnings >= 1) {
-      openPrediction = { innings: 2, over: 1, label: 'Inn 2 · Over 1' };
     }
   } else if (nextInnings === 2 && !inn2.completed) {
     const currentOver2 = Math.floor(inn2.legalBalls / 6) + 1;

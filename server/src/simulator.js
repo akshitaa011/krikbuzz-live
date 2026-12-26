@@ -37,7 +37,6 @@ function pickBowlerForOver(bowlingTeamCode, overNumber) {
 export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMatchId = 'demo' }) {
   let timer = null;
   let running = false;
-  let pauseTicks = 0;
 
   async function simulateBall(matchId, override = null, { forceLlm = false } = {}) {
     const match = db.getMatchById(matchId);
@@ -205,8 +204,8 @@ export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMa
     const activeViewers = wsHub.getStats?.()?.perMatch?.[matchId] || 0;
     const skipLlm = !forceLlm && activeViewers === 0;
 
-    // M6(a): Fire-and-forget async AI commentary (NEVER blocks ball fan-out!)
-    generateBallCommentary(savedBall, updatedScoreboard, { skipLlm })
+    // M6(a): Fire-and-forget async AI commentary from ball data ONLY (never blocks live fan-out!)
+    generateBallCommentary(savedBall, { skipLlm })
       .then((commentary) => {
         if (!commentary) return;
         db.updateBallCommentary(matchId, savedBall.seq, commentary);
@@ -254,15 +253,8 @@ export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMa
     if (running) return;
     running = true;
     try {
-      if (pauseTicks > 0) {
-        pauseTicks -= 1;
-        return;
-      }
-      const res = await simulateBall(autoStartMatchId);
-      if (res.scoreboard.innings2Completed) {
-        // Brief celebration pause before next looped cycle starts
-        pauseTicks = 2;
-      }
+      // Loop continuously with no multi-tick pause so cadence always stays <= 3s
+      await simulateBall(autoStartMatchId);
     } catch (err) {
       console.error('[simulator] tick failed:', err.message);
     } finally {

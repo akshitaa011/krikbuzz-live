@@ -303,7 +303,17 @@ export default function App() {
       setInningsSummaries([]);
       showToast(`New live match cycle #${resetSb.cycle} started!`);
     },
-    onSynced: ({ replayedCount: count }) => {
+    onSynced: ({ replayedCount: count, scoreboard: syncedSb }) => {
+      if (syncedSb) {
+        setScoreboard(syncedSb);
+      } else if (count > 0) {
+        api
+          .getMatch(activeMatchId)
+          .then((res) => {
+            if (res.scoreboard) setScoreboard(res.scoreboard);
+          })
+          .catch(() => {});
+      }
       if (count > 0) {
         showToast(`Caught up ${count} missed ball${count === 1 ? '' : 's'}!`);
       }

@@ -231,47 +231,49 @@ export async function moderateChatMessage(text) {
 }
 
 /**
- * M6(a): One-line grounded commentary generated strictly from ball data + scoreboard snapshot.
+ * M6(a): One-line grounded commentary generated strictly from delivery (ball) data ONLY.
+ * No scoreboard totals or external match context are passed into the prompt.
  */
-function deterministicCommentary(ball, scoreboard) {
-  const score = `${scoreboard.runs}/${scoreboard.wickets} (${scoreboard.overs})`;
+function deterministicCommentary(ball) {
   const b = ball.batter;
   const bw = ball.bowler;
   const ov = ball.overLabel;
 
   if (ball.wicket) {
-    return `${ov} WICKET! ${bw} removes ${b} (${ball.dismissal || 'out'}). Score is now ${score}.`;
+    return `${ov} WICKET! ${bw} removes ${b} (${ball.dismissal || 'out'}).`;
   }
   if (ball.extraType === 'wide') {
     const add = ball.totalRuns ?? 1;
-    return `${ov} Wide from ${bw} to ${b}, ${add} extra run${add > 1 ? 's' : ''} added. ${score}.`;
+    return `${ov} Wide from ${bw} to ${b}, ${add} extra run${add > 1 ? 's' : ''} added.`;
   }
   if (ball.extraType === 'no-ball') {
-    return `${ov} No-ball by ${bw}! Free hit pressure builds, ${ball.totalRuns} run${ball.totalRuns > 1 ? 's' : ''} off it. ${score}.`;
+    return `${ov} No-ball by ${bw} to ${b}! ${ball.totalRuns} run${ball.totalRuns > 1 ? 's' : ''} off the delivery.`;
   }
   if (ball.runs === 6) {
-    return `${ov} HUGE SIX! ${b} launches ${bw} over the rope! ${scoreboard.battingTeamName} race to ${score}.`;
+    return `${ov} HUGE SIX! ${b} launches ${bw} over the rope!`;
   }
   if (ball.runs === 4) {
-    return `${ov} FOUR! Crisp stroke from ${b} off ${bw} racing to the boundary. ${score}.`;
+    return `${ov} FOUR! Crisp stroke from ${b} off ${bw} racing to the boundary.`;
   }
   if (ball.runs === 0) {
-    return `${ov} Dot ball! ${bw} keeps ${b} quiet and builds pressure. ${score}.`;
+    return `${ov} Dot ball! ${bw} keeps ${b} quiet and builds pressure.`;
   }
   if (ball.runs === 3) {
-    return `${ov} Good running! ${b} pushes ${bw} into the gap for three. ${score}.`;
+    return `${ov} Good running! ${b} pushes ${bw} into the gap for three.`;
   }
   if (ball.runs === 2) {
-    return `${ov} Two runs taken by ${b} off ${bw}, keeping the board ticking. ${score}.`;
+    return `${ov} Two runs taken by ${b} off ${bw}.`;
   }
-  return `${ov} Single rotated by ${b} off ${bw}. ${scoreboard.battingTeamName} at ${score}.`;
+  return `${ov} Single rotated by ${b} off ${bw}.`;
 }
 
-export async function generateBallCommentary(ball, scoreboard, { skipLlm = false } = {}) {
-  const fallback = deterministicCommentary(ball, scoreboard);
+export async function generateBallCommentary(ball, { skipLlm = false } = {}) {
+  const fallback = deterministicCommentary(ball);
   if (skipLlm || getActiveProvider() === 'grounded-local' || isLlmCoolingDown()) return fallback;
 
   const ballFacts = {
+    seq: ball.seq,
+    innings: ball.innings,
     over: ball.overLabel,
     batter: ball.batter,
     bowler: ball.bowler,
@@ -281,13 +283,10 @@ export async function generateBallCommentary(ball, scoreboard, { skipLlm = false
     wicket: ball.wicket,
     dismissal: ball.dismissal,
     badge: formatBallBadge(ball),
-    team: scoreboard.battingTeamName,
-    score: `${scoreboard.runs}/${scoreboard.wickets}`,
-    overs: scoreboard.overs,
   };
 
   const line = await callLlm(
-    'You are a crisp T20 cricket commentator. Write EXACTLY one energetic sentence (max 22 words) using ONLY the provided ball JSON facts. Do NOT invent shot names like "switch hit" if uncertain, crowd size, speeds, distances, or stats not in the JSON.',
+    'You are a crisp T20 cricket commentator. Write EXACTLY one energetic sentence (max 22 words) using ONLY the provided delivery JSON facts. Do NOT mention team totals, scores, crowd size, ball speeds, distances, or any stat not in the JSON.',
     JSON.stringify(ballFacts),
     { timeoutMs: 3500, maxTokens: 60, temperature: 0.3 }
   );

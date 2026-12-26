@@ -41,6 +41,15 @@ const jwtSecret =
       })()
     : crypto.createHash('sha256').update(`krikbuzz-dev-${repoRoot}`).digest('hex'));
 
+const adminPasswordGenerated = !process.env.ADMIN_PASSWORD;
+const adminPassword =
+  process.env.ADMIN_PASSWORD ||
+  (isProd
+    ? (() => {
+        throw new Error('ADMIN_PASSWORD must be set in production');
+      })()
+    : crypto.randomBytes(12).toString('base64url'));
+
 const rawDbPath = process.env.DB_PATH || path.join(serverRoot, 'data', 'krikbuzz.db');
 const dbPath = path.isAbsolute(rawDbPath) ? rawDbPath : path.resolve(serverRoot, rawDbPath);
 
@@ -54,7 +63,8 @@ export const config = {
   jwtSecret,
   tokenTtlSeconds: Number(process.env.TOKEN_TTL_SECONDS || 60 * 60 * 24 * 7),
   adminEmail: (process.env.ADMIN_EMAIL || 'admin@krikbuzz.local').toLowerCase(),
-  adminPassword: process.env.ADMIN_PASSWORD || 'AdminCricket!2026',
+  adminPassword,
+  adminPasswordGenerated,
   adminName: process.env.ADMIN_NAME || 'Match Admin',
   ballIntervalMs: Math.max(500, Number(process.env.BALL_INTERVAL_MS || 2500)),
   enableSimulator: process.env.ENABLE_SIMULATOR !== 'false',

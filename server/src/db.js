@@ -294,6 +294,11 @@ export function createDatabase(dbPath = config.dbPath) {
         'admin',
         now
       );
+      if (!config.isProd && config.adminPasswordGenerated && config.nodeEnv !== 'test') {
+        console.warn(
+          `[auth] Seeded dev admin "${config.adminEmail}" with generated password: ${config.adminPassword} (set ADMIN_PASSWORD in .env to override)`
+        );
+      }
     }
 
     // Seed demo always-live match
@@ -418,6 +423,19 @@ export function createDatabase(dbPath = config.dbPath) {
       const safeSince = Number.isFinite(Number(since)) ? Math.max(0, Math.floor(Number(since))) : 0;
       const safeLimit = Math.min(5000, Math.max(1, Number(limit) || 1000));
       return stmts.getBallsSince.all(matchId, safeSince, safeLimit).map(mapBallRow);
+    },
+    getAllBallsSince(matchId, since = 0, batchSize = 1000) {
+      let cursor = Number.isFinite(Number(since)) ? Math.max(0, Math.floor(Number(since))) : 0;
+      const size = Math.min(5000, Math.max(1, Number(batchSize) || 1000));
+      const all = [];
+      while (true) {
+        const batch = stmts.getBallsSince.all(matchId, cursor, size).map(mapBallRow);
+        if (batch.length === 0) break;
+        for (const ball of batch) all.push(ball);
+        cursor = batch[batch.length - 1].seq;
+        if (batch.length < size) break;
+      }
+      return all;
     },
     getBallsForCycle(matchId, cycle) {
       return stmts.getBallsForCycle.all(matchId, cycle).map(mapBallRow);
