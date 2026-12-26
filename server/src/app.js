@@ -336,7 +336,8 @@ export function createApp({ db, wsHub, simulator, pubsub }) {
     for (let i = 0; i < count; i++) {
       const { ball, scoreboard } = await simulator.simulateBall(
         req.params.id,
-        hasOverride ? req.body : null
+        hasOverride ? req.body : null,
+        { forceLlm: true }
       );
       simulatedBalls.push(ball);
       lastScoreboard = scoreboard;

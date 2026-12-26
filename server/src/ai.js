@@ -30,11 +30,34 @@ function getActiveProvider() {
   return 'grounded-local';
 }
 
+let llmCooldownUntil = 0;
+let lastCooldownLogAt = 0;
+
+function isLlmCoolingDown() {
+  return Date.now() < llmCooldownUntil;
+}
+
+function triggerLlmCooldown(res, fallbackMs = 60_000) {
+  const retryAfter = Number(res?.headers?.get?.('retry-after'));
+  const waitMs =
+    Number.isFinite(retryAfter) && retryAfter > 0
+      ? Math.min(300_000, Math.max(15_000, retryAfter * 1000))
+      : fallbackMs;
+  llmCooldownUntil = Date.now() + waitMs;
+  if (Date.now() - lastCooldownLogAt > 30_000) {
+    lastCooldownLogAt = Date.now();
+    console.warn(`[ai] ${getActiveProvider()} rate-limited (HTTP 429); backing off to grounded-local for ${Math.round(waitMs / 1000)}s`);
+  }
+}
+
 export function getAiProviderInfo() {
   const provider = getActiveProvider();
+  const cooldownRemainingSeconds = Math.max(0, Math.ceil((llmCooldownUntil - Date.now()) / 1000));
   return {
     provider,
     liveLlm: provider !== 'grounded-local',
+    coolingDown: cooldownRemainingSeconds > 0,
+    cooldownRemainingSeconds,
     model:
       provider === 'gemini'
         ? config.ai.geminiModel
@@ -52,7 +75,7 @@ async function callLlm(
   { timeoutMs = 4500, maxTokens = 200, temperature = 0.2, jsonMode = false } = {}
 ) {
   const provider = getActiveProvider();
-  if (provider === 'grounded-local') return null;
+  if (provider === 'grounded-local' || isLlmCoolingDown()) return null;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -78,6 +101,10 @@ async function callLlm(
           generationConfig,
         }),
       });
+      if (res.status === 429) {
+        triggerLlmCooldown(res, 120_000);
+        return null;
+      }
       if (!res.ok) return null;
       const data = await res.json();
       const parts = data?.candidates?.[0]?.content?.parts || [];
@@ -108,6 +135,10 @@ async function callLlm(
         ],
       }),
     });
+    if (res.status === 429) {
+      triggerLlmCooldown(res, 60_000);
+      return null;
+    }
     if (!res.ok) return null;
     const data = await res.json();
     return data?.choices?.[0]?.message?.content?.trim() || null;
@@ -236,9 +267,9 @@ function deterministicCommentary(ball, scoreboard) {
   return `${ov} Single rotated by ${b} off ${bw}. ${scoreboard.battingTeamName} at ${score}.`;
 }
 
-export async function generateBallCommentary(ball, scoreboard) {
+export async function generateBallCommentary(ball, scoreboard, { skipLlm = false } = {}) {
   const fallback = deterministicCommentary(ball, scoreboard);
-  if (getActiveProvider() === 'grounded-local') return fallback;
+  if (skipLlm || getActiveProvider() === 'grounded-local' || isLlmCoolingDown()) return fallback;
 
   const ballFacts = {
     over: ball.overLabel,
@@ -290,9 +321,9 @@ function deterministicInningsSummary(inningsSummary) {
   return { summary, highlights };
 }
 
-export async function generateInningsSummary(inningsSummary) {
+export async function generateInningsSummary(inningsSummary, { skipLlm = false } = {}) {
   const fallback = deterministicInningsSummary(inningsSummary);
-  if (getActiveProvider() === 'grounded-local') return fallback;
+  if (skipLlm || getActiveProvider() === 'grounded-local' || isLlmCoolingDown()) return fallback;
 
   const facts = {
     team: inningsSummary.battingTeamName,

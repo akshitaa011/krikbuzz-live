@@ -39,7 +39,7 @@ export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMa
   let running = false;
   let pauseTicks = 0;
 
-  async function simulateBall(matchId, override = null) {
+  async function simulateBall(matchId, override = null, { forceLlm = false } = {}) {
     const match = db.getMatchById(matchId);
     if (!match) {
       throw new Error(`Match '${matchId}' not found`);
@@ -201,8 +201,12 @@ export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMa
       }
     }
 
+    // Save LLM quota: only call live LLM for background commentary/summaries when at least 1 fan is connected (or admin manual simulate)
+    const activeViewers = wsHub.getStats?.()?.perMatch?.[matchId] || 0;
+    const skipLlm = !forceLlm && activeViewers === 0;
+
     // M6(a): Fire-and-forget async AI commentary (NEVER blocks ball fan-out!)
-    generateBallCommentary(savedBall, updatedScoreboard)
+    generateBallCommentary(savedBall, updatedScoreboard, { skipLlm })
       .then((commentary) => {
         if (!commentary) return;
         db.updateBallCommentary(matchId, savedBall.seq, commentary);
@@ -223,7 +227,7 @@ export function createMatchSimulator({ db, wsHub, intervalMs = 2500, autoStartMa
     if (justFinishedInnings1 || justFinishedInnings2) {
       const finishedInnNum = justFinishedInnings1 ? 1 : 2;
       const finishedInnObj = finishedInnNum === 1 ? updatedScoreboard.innings1 : updatedScoreboard.innings2;
-      generateInningsSummary(finishedInnObj)
+      generateInningsSummary(finishedInnObj, { skipLlm })
         .then(({ summary, highlights }) => {
           const saved = db.saveInningsSummary({
             matchId,
