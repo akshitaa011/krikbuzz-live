@@ -63,11 +63,15 @@ function waitForSynced(ws, timeoutMs = 8000) {
 async function run() {
   console.log(`\nVerifying Krikbuzz Live deployment at: ${baseUrl}\n`);
 
-  // 1. Health
+  // 1. Health & Web UI
   const health = await jsonReq('/api/health');
   assert.equal(health.status, 200, 'health HTTP status');
   assert.equal(health.data.status, 'ok', 'health status ok');
-  console.log(`✓ [1/6] Health OK (pubsub=${health.data.pubsubMode}, ai=${health.data.ai?.provider})`);
+  const uiRes = await fetch(`${baseUrl}/`);
+  assert.equal(uiRes.status, 200, 'web UI HTTP status');
+  const uiHtml = await uiRes.text();
+  assert.ok(uiHtml.includes('id="root"'), 'web UI HTML root missing');
+  console.log(`✓ [1/7] Health & Web UI OK (pubsub=${health.data.pubsubMode}, ai=${health.data.ai?.provider})`);
 
   // 2. Signup & login
   const email = `verify.${Date.now()}@example.com`;
@@ -87,7 +91,7 @@ async function run() {
   const token = login.data.token;
   const me = await jsonReq('/api/auth/me', { token });
   assert.equal(me.status, 200, 'auth/me failed');
-  console.log(`✓ [2/6] Signup, login, and Bearer /api/auth/me OK (${email})`);
+  console.log(`✓ [2/7] Signup, login, and Bearer /api/auth/me OK (${email})`);
 
   // 3. Two WebSocket sessions receiving the same live ball update
   const ws1 = new WebSocket(`${wsBaseUrl}/ws?matchId=demo`);
@@ -98,7 +102,7 @@ async function run() {
   assert.equal(ball1.seq, ball2.seq, 'both WS sessions must receive identical ball seq');
   ws1.close();
   ws2.close();
-  console.log(`✓ [3/6] Two concurrent WS sessions synced & received identical live ball #${ball1.seq}`);
+  console.log(`✓ [3/7] Two concurrent WS sessions synced & received identical live ball #${ball1.seq}`);
 
   // 4. Reconnect replay from since = ball1.seq - 2
   const replaySince = Math.max(0, ball1.seq - 2);
@@ -111,7 +115,7 @@ async function run() {
     assert.ok(replayRes.replayed[i] > replayRes.replayed[i - 1], 'replayed balls must be strictly ascending');
   }
   assert.ok(replayRes.synced.scoreboard, 'reconnected synced payload must include authoritative scoreboard');
-  console.log(`✓ [4/6] Reconnect replay OK (since=${replaySince} -> [${replayRes.replayed.join(', ')}] + scoreboard)`);
+  console.log(`✓ [4/7] Reconnect replay OK (since=${replaySince} -> [${replayRes.replayed.join(', ')}] + scoreboard)`);
 
   // 5. Predictions window validation & leaderboard
   const matchRes = await jsonReq('/api/matches/demo');
@@ -136,30 +140,54 @@ async function run() {
   const lb = await jsonReq('/api/matches/demo/leaderboard');
   assert.equal(lb.status, 200);
   assert.ok(Array.isArray(lb.data.leaderboard));
-  console.log(`✓ [5/6] Predictions & leaderboard OK (open=${openPred?.label || 'none'}, rows=${lb.data.leaderboard.length})`);
+  console.log(`✓ [5/7] Predictions & leaderboard OK (open=${openPred?.label || 'none'}, rows=${lb.data.leaderboard.length})`);
 
   // 6. Chat moderation (422) & rate limit (5/10s -> 429)
+  // Send the 5 window-filling requests concurrently so live LLM moderation latency doesn't outlast the 10s window
   const modBlock = await jsonReq('/api/matches/demo/chat', {
     method: 'POST',
     token,
     body: { text: 'you are a stupid asshole' },
   });
   assert.equal(modBlock.status, 422, `expected 422 moderation block, got ${modBlock.status}`);
-  for (let i = 1; i <= 4; i++) {
-    const ok = await jsonReq('/api/matches/demo/chat', {
-      method: 'POST',
-      token,
-      body: { text: `Live deploy check cheer #${i}` },
-    });
-    assert.equal(ok.status, 201, `expected 201 on chat #${i}, got ${ok.status}`);
-  }
+
+  const cleanCheers = await Promise.all(
+    [1, 2, 3, 4].map((i) =>
+      jsonReq('/api/matches/demo/chat', {
+        method: 'POST',
+        token,
+        body: { text: `What a great shot! Go team #${i}` },
+      })
+    )
+  );
+  cleanCheers.forEach((ok, idx) => {
+    assert.equal(ok.status, 201, `expected 201 on chat #${idx + 1}, got ${ok.status}`);
+  });
+
   const rl = await jsonReq('/api/matches/demo/chat', {
     method: 'POST',
     token,
-    body: { text: 'Rate limit probe' },
+    body: { text: 'Brilliant bowling from Bumrah!' },
   });
   assert.equal(rl.status, 429, `expected 429 rate limit, got ${rl.status}`);
-  console.log('✓ [6/6] Chat AI moderation (422) & sliding-window rate limit (429) OK');
+  console.log('✓ [6/7] Chat AI moderation (422) & sliding-window rate limit (429) OK');
+
+  // 7. Grounded Ask the Match & out-of-scope refusal
+  const askGood = await jsonReq('/api/matches/demo/ask', {
+    method: 'POST',
+    body: { question: 'Who is the top scorer?' },
+  });
+  assert.equal(askGood.status, 200);
+  assert.equal(askGood.data.refused, false);
+  assert.equal(typeof askGood.data.answer, 'string');
+
+  const askRefuse = await jsonReq('/api/matches/demo/ask', {
+    method: 'POST',
+    body: { question: 'What is the weather forecast today?' },
+  });
+  assert.equal(askRefuse.status, 200);
+  assert.equal(askRefuse.data.refused, true);
+  console.log(`✓ [7/7] Ask the Match grounded & refusal OK (engine=${askGood.data.engine})`);
 
   console.log('\nAll automated live checks passed!');
   console.log(`Manual persistence check: restart/redeploy the service, then confirm login works for "${email}".\n`);
