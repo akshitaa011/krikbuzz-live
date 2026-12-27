@@ -227,3 +227,72 @@ test('durable DB lease & fencing token survive complete Redis state loss / resta
   await sim.stop();
   db.close();
 });
+
+test('write lease validation rejects wrong owner, expired lease (even with no new leader), and mismatched fence', async () => {
+  const db = createDatabase(':memory:');
+  const baseBall = {
+    matchId: 'demo',
+    cycle: 1,
+    innings: 1,
+    overNumber: 1,
+    ballInOver: 1,
+    overLabel: '0.1',
+    batter: 'Rohit Sharma',
+    nonStriker: 'Yashasvi Jaiswal',
+    bowler: 'Mitchell Starc',
+    nextStriker: 'Rohit Sharma',
+    nextNonStriker: 'Yashasvi Jaiswal',
+    nextBowler: 'Mitchell Starc',
+    runs: 4,
+    totalRuns: 4,
+    extraType: null,
+    wicket: false,
+  };
+
+  // hub-1 holds an active short lease (40ms, fence=1)
+  const lease1 = db.acquireSimulatorLease('demo', 'hub-1', 40);
+  assert.equal(lease1.acquired, true);
+  assert.equal(lease1.fencingToken, 1);
+
+  // 1. Valid write succeeds
+  const okBall = db.recordBall(baseBall, 1, 'live', { ownerId: 'hub-1', fencingToken: 1 });
+  assert.equal(okBall.seq, 1);
+
+  // 2. Wrong owner rejected on BOTH recordBall and advanceMatchCycle
+  assert.throws(
+    () => db.recordBall(baseBall, 1, 'live', { ownerId: 'hub-2', fencingToken: 1 }),
+    (err) => err.code === 'STALE_LEADER'
+  );
+  assert.throws(
+    () => db.advanceMatchCycle('demo', 2, { ownerId: 'hub-2', fencingToken: 1 }),
+    (err) => err.code === 'STALE_LEADER'
+  );
+
+  // 3. Mismatched fencing token (higher OR lower) rejected on BOTH recordBall and advanceMatchCycle
+  assert.throws(
+    () => db.recordBall(baseBall, 1, 'live', { ownerId: 'hub-1', fencingToken: 99 }),
+    (err) => err.code === 'STALE_LEADER'
+  );
+  assert.throws(
+    () => db.advanceMatchCycle('demo', 2, { ownerId: 'hub-1', fencingToken: 0 }),
+    (err) => err.code === 'STALE_LEADER'
+  );
+
+  // 4. Wait for lease to expire — NO other leader has acquired yet!
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(db.getMatchById('demo').leaderFence, 1); // still 1
+
+  // Both recordBall and advanceMatchCycle MUST reject expired owner even before another instance acquires
+  assert.throws(
+    () => db.recordBall(baseBall, 1, 'live', { ownerId: 'hub-1', fencingToken: 1 }),
+    (err) => err.code === 'STALE_LEADER'
+  );
+  assert.throws(
+    () => db.advanceMatchCycle('demo', 2, { ownerId: 'hub-1', fencingToken: 1 }),
+    (err) => err.code === 'STALE_LEADER'
+  );
+  assert.equal(db.getMatchById('demo').lastSeq, 1);
+  assert.equal(db.getMatchById('demo').currentCycle, 1);
+
+  db.close();
+});

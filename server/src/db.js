@@ -363,6 +363,56 @@ export function createDatabase(dbPath = config.dbPath) {
 
   seed();
 
+  /**
+   * Validates ALL THREE lease invariants inside the same BEGIN IMMEDIATE transaction:
+   * 1. leader_owner matches the writing simulator
+   * 2. leader_expires_at > now (blocks expired leaders even before a new leader acquires)
+   * 3. supplied fencingToken === leader_fence (exact match)
+   */
+  function assertActiveLeaderLease(matchRow, leaderLease, nowMs = Date.now()) {
+    if (leaderLease === null || leaderLease === undefined) {
+      return Number(matchRow.leader_fence || 0);
+    }
+
+    const isObj = typeof leaderLease === 'object';
+    const expectedOwner = isObj ? leaderLease.ownerId : null;
+    const rawToken = isObj ? leaderLease.fencingToken : leaderLease;
+    const now = Number(isObj && leaderLease.nowMs !== undefined ? leaderLease.nowMs : nowMs);
+
+    if (rawToken === null || rawToken === undefined) {
+      return Number(matchRow.leader_fence || 0);
+    }
+
+    const token = Number(rawToken);
+    const currentOwner = matchRow.leader_owner || null;
+    const expiresAt = Number(matchRow.leader_expires_at || 0);
+    const currentFence = Number(matchRow.leader_fence || 0);
+
+    if (!expectedOwner || currentOwner !== expectedOwner) {
+      const err = new Error(
+        `Leader lease owner mismatch: expected "${expectedOwner || 'none'}", stored "${currentOwner || 'none'}"`
+      );
+      err.code = 'STALE_LEADER';
+      throw err;
+    }
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+      const err = new Error(
+        `Leader lease expired for "${expectedOwner}" (expiresAt=${expiresAt}, now=${now})`
+      );
+      err.code = 'STALE_LEADER';
+      throw err;
+    }
+    if (!Number.isFinite(token) || token !== currentFence) {
+      const err = new Error(
+        `Stale or mismatched leader fencing token ${rawToken} rejected (current fence is ${currentFence})`
+      );
+      err.code = 'STALE_LEADER';
+      throw err;
+    }
+
+    return currentFence;
+  }
+
   return {
     raw: db,
     close() {
@@ -494,24 +544,12 @@ export function createDatabase(dbPath = config.dbPath) {
         throw err;
       }
     },
-    recordBall(ballData, nextCycle = null, nextStatus = 'live', fencingToken = null) {
+    recordBall(ballData, nextCycle = null, nextStatus = 'live', leaderLease = null) {
       db.exec('BEGIN IMMEDIATE');
       try {
         const matchRow = stmts.getMatchById.get(ballData.matchId);
         if (!matchRow) throw new Error(`Match not found: ${ballData.matchId}`);
-        const currentFence = Number(matchRow.leader_fence || 0);
-        let nextFence = currentFence;
-        if (fencingToken !== null && fencingToken !== undefined) {
-          const token = Number(fencingToken);
-          if (!Number.isFinite(token) || token < currentFence) {
-            const err = new Error(
-              `Stale leader fencing token ${fencingToken} rejected (current fence is ${currentFence})`
-            );
-            err.code = 'STALE_LEADER';
-            throw err;
-          }
-          nextFence = Math.max(currentFence, token);
-        }
+        const nextFence = assertActiveLeaderLease(matchRow, leaderLease);
 
         const maxRow = stmts.getMaxSeq.get(ballData.matchId);
         const seq = Math.max(matchRow.last_seq, maxRow.max_seq) + 1;
@@ -560,7 +598,7 @@ export function createDatabase(dbPath = config.dbPath) {
         throw err;
       }
     },
-    advanceMatchCycle(matchId, newCycle, fencingToken = null) {
+    advanceMatchCycle(matchId, newCycle, leaderLease = null) {
       db.exec('BEGIN IMMEDIATE');
       try {
         const matchRow = stmts.getMatchById.get(matchId);
@@ -568,19 +606,7 @@ export function createDatabase(dbPath = config.dbPath) {
           db.exec('COMMIT');
           return;
         }
-        const currentFence = Number(matchRow.leader_fence || 0);
-        let nextFence = currentFence;
-        if (fencingToken !== null && fencingToken !== undefined) {
-          const token = Number(fencingToken);
-          if (!Number.isFinite(token) || token < currentFence) {
-            const err = new Error(
-              `Stale leader fencing token ${fencingToken} rejected (current fence is ${currentFence})`
-            );
-            err.code = 'STALE_LEADER';
-            throw err;
-          }
-          nextFence = Math.max(currentFence, token);
-        }
+        const nextFence = assertActiveLeaderLease(matchRow, leaderLease);
         stmts.updateMatchSeqCycle.run(matchRow.last_seq, newCycle, 'live', nextFence, matchId);
         db.exec('COMMIT');
       } catch (err) {

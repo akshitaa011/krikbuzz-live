@@ -47,11 +47,16 @@ export function createMatchSimulator({
   let isLeader = false;
   let currentFencingToken = null;
 
-  async function simulateBall(matchId, override = null, { forceLlm = false, fencingToken = null } = {}) {
+  async function simulateBall(matchId, override = null, { forceLlm = false, fencingToken = null, leaderOwner = null } = {}) {
     const match = db.getMatchById(matchId);
     if (!match) {
       throw new Error(`Match '${matchId}' not found`);
     }
+
+    const leaderLease =
+      fencingToken !== null && fencingToken !== undefined
+        ? { ownerId: leaderOwner || ownerId, fencingToken }
+        : null;
 
     let cycle = match.currentCycle;
     let cycleBalls = db.getBallsForCycle(matchId, cycle);
@@ -60,7 +65,7 @@ export function createMatchSimulator({
     // If previous cycle is completed, seamlessly start a new cycle with monotonically increasing seq!
     if (sb.innings2Completed) {
       cycle += 1;
-      db.advanceMatchCycle(matchId, cycle, fencingToken);
+      db.advanceMatchCycle(matchId, cycle, leaderLease);
       cycleBalls = [];
       sb = computeScoreboard({ ...match, currentCycle: cycle }, [], cycle);
       await wsHub.broadcast(matchId, {
@@ -167,7 +172,7 @@ export function createMatchSimulator({
       },
       cycle,
       'live',
-      fencingToken
+      leaderLease
     );
 
     const updatedBalls = [...cycleBalls, savedBall];
@@ -282,7 +287,7 @@ export function createMatchSimulator({
       }
 
       // Loop continuously with no multi-tick pause so cadence always stays <= 3s
-      await simulateBall(autoStartMatchId, null, { fencingToken: fence });
+      await simulateBall(autoStartMatchId, null, { fencingToken: fence, leaderOwner: ownerId });
     } catch (err) {
       if (err?.code === 'STALE_LEADER') {
         console.warn(`[simulator] ${ownerId} dropped stale write: ${err.message}`);
