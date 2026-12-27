@@ -1,6 +1,51 @@
 # Krikbuzz Live 🏏
 
-A real-time, mobile-first cricket match centre built to keep fans synced to the ball: sub-second WebSocket fan-out, race-free reconnect replay (`?since=<seq>`), live over predictions & leaderboard, AI-moderated rate-limited fan chat, strictly grounded AI commentary & **"Ask the match"** Q&A, innings summary highlights, offline PWA scorecard, wicket push notifications, and voice Q&A.
+A real-time, mobile-first cricket match centre built to keep fans synced to the ball: sub-second WebSocket fan-out, race-free paginated reconnect replay (`?since=<seq>`), live over predictions & leaderboard, AI-moderated rate-limited fan chat, strictly grounded AI commentary & **"Ask the match"** Q&A, innings summary highlights, offline PWA scorecard, wicket notifications, and voice Q&A.
+
+- **Live Deployment (Railway)**: https://krikbuzz-live-production-a6c169aa.up.railway.app
+- **Architecture, Diagram & Trade-offs**: [ARCHITECTURE.md](ARCHITECTURE.md)
+
+---
+
+## Feature Status
+
+| Area | Requirement | Status | Notes |
+| --- | --- | --- | --- |
+| **M1** | Auth & server-enforced roles (`fan` / `admin`) | ✅ Live | `scrypt` password hashing, HMAC-SHA256 Bearer JWT, DB role check on every protected request; public signup forces `fan`. |
+| **M2** | Sequenced live feed & accurate scoreboard | ✅ Live | Monotonic `seq` per match across looping cycles, legal-ball-only overs (`X.Y`), CRR/RRR, extras, FOW, SQLite WAL persistence. |
+| **M3** | Realtime fan-out (<1s) & reconnect replay | ✅ Live | Cursor-paginated replay before live handoff (no cap), deduplicated live buffer, authoritative `scoreboard` on `synced`, 50-client WS test `<1s`. |
+| **M4** | Predictions & live leaderboard | ✅ Live | Strictly next unstarted over of active innings, locked on first ball (`409`), unique per fan/over (`409`), `10` exact / `3` adjacent / `0` miss, live WS leaderboard. |
+| **M5** | Fan chat (realtime, 5/10s, AI moderation `422`) | ✅ Live | WS broadcast, Redis atomic Lua sliding-window `5 msgs / 10s` (`429`), rule + Gemini JSON-mode moderation (`422`). |
+| **M6** | AI commentary & grounded "Ask the Match" | ✅ Live | Non-blocking ball-data-only commentary (Gemini `gemini-2.5-flash`), `MatchFacts`-grounded Q&A, out-of-scope refusals, post-generation numeric verifier, `429` cooldown fallback. |
+| **M7** | Responsive mobile UI & accessibility | ✅ Live | Mobile bottom nav + desktop 2-col layout, skeletons, empty/error states, ARIA roles/`aria-live`, keyboard navigation, tabular numerals. |
+| **G1** | Multi-instance WS hub with Redis pub/sub | ✅ Ready | `RedisPubSub` (`ioredis`) + `REQUIRE_REDIS=true` fail-fast + shared Lua rate limiter + `docker-compose.yml` + real Redis CI integration test. Deployed with 1 app replica + Redis (SQLite persistence limit documented in `ARCHITECTURE.md`). |
+| **G2** | AI innings summary (3 highlights) | ✅ Live | Automatically generated & broadcast via WS at the end of each innings. |
+| **Bonus** | Offline PWA scorecard | ✅ Live | `manifest.webmanifest` + `sw.js` + `localStorage` fallback snapshot. |
+| **Bonus** | Wicket push notifications | ⚠️ Partial | In-app wicket toast + Browser `Notification` API when tab/SW is open (requires browser Allow permission; no server-side VAPID Web Push when tab is closed). |
+| **Bonus** | Voice "Ask the Match" | ✅ Live | Web Speech API (`SpeechRecognition`) mic input with auto-submit (Chrome/Edge). |
+
+---
+
+## Test Logins
+
+- **Fan account**: Use the **Sign In → Sign Up** modal on the live app (or `POST /api/auth/signup`) with any email/password (`min 6 chars`) — accounts are created instantly with role `fan` and persisted on the server volume.
+- **Admin account (for `POST /api/matches/:id/simulate`)**: For security, production admin credentials are **never committed** to this repository. Configure `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env` locally (or in Railway/Render environment variables) — in local dev, omitting `ADMIN_PASSWORD` generates and logs a one-time random password at startup. (Evaluators testing against the hosted instance can request the seeded admin password or run the full RBAC test locally via `npm test`.)
+
+---
+
+## AI Usage Log
+
+### Development Tooling
+- **Google Antigravity (Gemini models)** was used to scaffold, iterate, write automated tests, debug TLS/Gemini model compatibility (`gemini-2.0-flash` `404` → `gemini-2.5-flash` with `thinkingBudget: 0`), harden concurrency/lease fencing, configure Docker/CI/Railway deployment, and draft documentation.
+- **Code review iterations** caught and fixed: uncapped paginated replay, scoreboard sync on reconnect, continuous `<3s` cycle reset cadence, strict prediction window enforcement, ball-only commentary prompt isolation, production secret enforcement, Redis fail-fast + `noeviction`, and atomic DB-backed leader lease + fencing validation.
+
+### Runtime AI Integration
+- **Provider**: Google Gemini (`gemini-2.5-flash`) with `thinkingConfig: { thinkingBudget: 0 }` and JSON mode (`responseMimeType: "application/json"`) for moderation, Q&A, and innings summaries. Also supports `GROQ_API_KEY` and `OPENROUTER_API_KEY`.
+- **Guardrails**:
+  - Ball commentary receives only individual delivery fields (never scoreboard totals).
+  - "Ask the Match" answers strictly from computed `MatchFacts` JSON, refuses out-of-scope questions, and runs `verifyNumbersGrounded()` on LLM output to reject invented numbers.
+  - Chat moderation layers fast deterministic regex rules ahead of Gemini classification to block abuse/harassment/spam with HTTP `422`.
+  - Background simulator skips LLM calls when `0` WS clients are connected and backs off on HTTP `429` (`120s`) using a grounded deterministic fallback so live play never stalls.
 
 ---
 
